@@ -37,3 +37,22 @@ This document outlines the detailed 3-stage plan for structuring the `news-termi
   3. Instantiate the Server and Source-Isolated Background Workers with Job Queues.
   4. Spawn the Background Workers and TUI inside separate goroutines.
 - **Graceful Shutdown:** Implement signal handling (`SIGINT`, `SIGTERM`) using `os.Signal` and `context.WithCancel` to gracefully shut down the workers, server, and TUI without data loss or connection leaks.
+
+### 3.3 Detailed TUI Implementation
+
+- **Screen Layout**: The TUI uses a `tview.Pages` root to manage two main views: the main dashboard and the post detail view. The main dashboard is a `tview.Flex` split into two panes: a left `tview.List` showing source names, and a right `tview.Table` displaying posts for the selected source. The detail view is a full‑screen `tview.TextView` with two clickable link `tview.TextView` elements for the original post URL and story page.
+
+- **Keystroke Logic**: Global shortcuts include `q`/`Ctrl‑C` to quit, `Esc` to return to the main screen, `Tab`/`←` to move focus between panes, `Enter` to open a post’s detail view, `O` (Shift‑O) to open the post’s original URL, arrow keys/`j`/`k` to scroll the post list, and `PageUp`/`PageDown` for paging. The UI updates the list asynchronously when a source is selected, fetching posts via `srv.GetStoriesBySource`.
+
+- **Server Communication**: The TUI never holds a persistent connection; it requests data on demand through thin wrapper methods in the server (e.g., `GetSources`, `GetStoriesBySource`, `GetStoryDetail`). These calls are made synchronously on the UI thread; if needed they can be wrapped in a goroutine with a channel to avoid blocking the UI.
+
+- **Component Placement**: The left pane occupies ~20 % of the terminal width and is anchored to the left side of the Flex container. The right pane expands to fill the remaining width and contains columns for title, points, recap, and date. The detail pane replaces the Flex container, centering the content view and placing the link views below it.
+
+These features are hold for future iteration
+
+- **Search**: A search input can be added at the top of the left pane. Typing filters the source list; the right pane automatically refreshes to show only posts from the selected source(s). The search term is stored in a variable read each time the list is rebuilt.
+
+- **Pagination**: The right‑pane list is paginated automatically by `tview`. An optional “Page X of Y” label can be displayed at the bottom for user awareness. Users can also jump to a specific page via a numeric entry if desired.
+
+- **Saving a Post**: The current UI does not provide an in‑app save action because posts are already persisted in the database. If a “bookmark” feature is desired, a small star icon can be added next to each row; clicking it toggles a saved flag and triggers a server call such as `srv.SavePost` (to be implemented).
+
