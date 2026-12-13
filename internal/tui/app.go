@@ -67,7 +67,8 @@ func (t *TUI) Run() error {
 
 	t.detailView = tview.NewTextView().
 		SetScrollable(true).
-		SetWrap(true)
+		SetWrap(true).
+		SetDynamicColors(true)
 	t.detailView.SetBorder(true).SetTitle(" Story Detail (Esc to go back, o to open URL) ")
 
 	t.statusBar = tview.NewTextView().
