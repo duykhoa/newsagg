@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -21,6 +22,20 @@ func main() {
 	cfg, err := config.LoadConfig()
 	if err != nil {
 		log.Printf("Error loading config, using defaults: %v", err)
+	}
+
+	// The TUI owns the terminal once it starts, so stdlib logging (including the
+	// worker's refresh messages) must not write to stderr or it paints over the
+	// screen. Send it to a file instead.
+	if cfg.LogFile != "" {
+		logFile, ferr := os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if ferr != nil {
+			log.Printf("Failed to open log file %s, logging to stderr: %v", cfg.LogFile, ferr)
+		} else {
+			defer logFile.Close()
+			log.SetOutput(logFile)
+			fmt.Fprintf(os.Stderr, "Logging to %s\n", cfg.LogFile)
+		}
 	}
 
 	// busy_timeout + WAL let the background worker write while the TUI reads.

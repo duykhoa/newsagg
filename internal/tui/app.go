@@ -78,6 +78,7 @@ func (t *TUI) Run() error {
 
 	t.statusBar = tview.NewTextView().
 		SetDynamicColors(true).
+		SetWrap(false).
 		SetTextAlign(tview.AlignLeft)
 	t.statusBar.SetText(" [yellow]q/Ctrl-C[white]: Quit  [yellow]Esc[white]: Back/Focus Sources  [yellow]r[white]: Refresh  [yellow]o[white]: Open URL ")
 
@@ -142,8 +143,42 @@ func (t *TUI) Run() error {
 
 	t.loadSources()
 
+	if t.jobs != nil {
+		go t.listenForEvents()
+	}
+
 	t.app.SetRoot(t.pages, true)
 	return t.app.Run()
+}
+
+// listenForEvents turns worker refresh outcomes into in-TUI notifications and
+// reloads the story list when the affected source is selected.
+func (t *TUI) listenForEvents() {
+	for {
+		select {
+		case <-t.ctx.Done():
+			return
+		case ev, ok := <-t.jobs.Events():
+			if !ok {
+				return
+			}
+			if t.ctx.Err() != nil {
+				return
+			}
+			t.app.QueueUpdateDraw(func() {
+				switch ev.State {
+				case worker.EventSuccess:
+					if ev.SourceName == t.selectedSourceName() {
+						t.loadStories()
+						return
+					}
+					t.setStatus(fmt.Sprintf("%s refreshed (%d stories)", ev.SourceName, ev.StoryCount))
+				case worker.EventFailed:
+					t.setStatus(fmt.Sprintf("%s refresh failed: %s", ev.SourceName, ev.Err))
+				}
+			})
+		}
+	}
 }
 
 func (t *TUI) toggleFocus() {
@@ -260,13 +295,13 @@ func (t *TUI) refreshSelectedSource() {
 
 	before := job.LastRun
 	if job.IsRunning() {
-		t.setStatus("Refresh already running - waiting...")
+		t.setStatus(fmt.Sprintf("%s refresh already running", name))
 		t.waitForRefresh(name, true, before)
 		return
 	}
 
 	t.jobs.TriggerRefresh(name)
-	t.setStatus("Refresh triggered - waiting...")
+	t.setStatus(fmt.Sprintf("Refreshing %s...", name))
 	t.waitForRefresh(name, false, before)
 }
 
@@ -434,6 +469,6 @@ func (t *TUI) setLoading(loading bool) {
 
 func (t *TUI) setStatus(msg string) {
 	if t.statusBar != nil {
-		t.statusBar.SetText(fmt.Sprintf(" %s  [gray](%s)[white]", msg, time.Now().Format("15:04:05")))
+		t.statusBar.SetText(fmt.Sprintf(" %s  [gray](%s)[white]", msg, time.Now().Format("15:04")))
 	}
 }

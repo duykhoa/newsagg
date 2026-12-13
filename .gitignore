@@ -2,3 +2,4 @@
 config.yaml
 news.db*
 bin/
+*.log

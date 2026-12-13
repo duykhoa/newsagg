@@ -53,6 +53,22 @@ type Job struct {
 // IsRunning reports whether the job is currently being executed.
 func (j Job) IsRunning() bool { return j.State == "running" }
 
+// Event states reported through Worker.Events.
+const (
+	EventSuccess = "success"
+	EventFailed  = "failed"
+)
+
+// Event describes the outcome of a completed refresh so the UI can notify the
+// user without the worker writing to the terminal.
+type Event struct {
+	SourceName string
+	State      string
+	StoryCount int
+	Err        string
+	NextRun    time.Time
+}
+
 // Worker runs scheduled refreshes for all sources and persists their state.
 type Worker struct {
 	db       *db.DB
@@ -65,6 +81,10 @@ type Worker struct {
 
 	mu      sync.Mutex
 	running map[int64]bool
+
+	// events is a best-effort feed of completed refreshes. Sends never block;
+	// if the consumer is gone the event is simply dropped.
+	events chan Event
 
 	wg sync.WaitGroup
 }
@@ -83,6 +103,7 @@ func NewWorker(database *db.DB, cfg *config.Config) (*Worker, error) {
 		stopCh:   make(chan struct{}),
 		wakeCh:   make(chan struct{}, 1),
 		running:  make(map[int64]bool),
+		events:   make(chan Event, 32),
 	}, nil
 }
 
@@ -283,6 +304,12 @@ func (w *Worker) executeJob(ctx context.Context, job db.GetJobsRow) {
 	}
 
 	log.Printf("worker: refreshed %s (%d stories), next run %s", job.Name, len(stories), next.Format(time.RFC3339))
+	w.emit(Event{
+		SourceName: job.Name,
+		State:      EventSuccess,
+		StoryCount: len(stories),
+		NextRun:    next,
+	})
 }
 
 func (w *Worker) failJob(job db.GetJobsRow, cause error) {
@@ -300,6 +327,24 @@ func (w *Worker) failJob(job db.GetJobsRow, cause error) {
 		SourceID:   job.SourceID,
 	}); err != nil {
 		log.Printf("worker: failed to mark job failed for %s: %v", job.Name, err)
+	}
+
+	w.emit(Event{
+		SourceName: job.Name,
+		State:      EventFailed,
+		Err:        cause.Error(),
+		NextRun:    next,
+	})
+}
+
+// Events returns a channel of completed refresh outcomes for the UI.
+func (w *Worker) Events() <-chan Event { return w.events }
+
+// emit publishes an event without ever blocking the worker.
+func (w *Worker) emit(ev Event) {
+	select {
+	case w.events <- ev:
+	default:
 	}
 }
 

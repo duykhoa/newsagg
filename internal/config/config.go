@@ -12,6 +12,7 @@ type Config struct {
 	GeminiModel    string
 	BatchSize      int
 	DBName         string
+	LogFile        string
 }
 
 func LoadConfig() (*Config, error) {
@@ -22,6 +23,7 @@ func LoadConfig() (*Config, error) {
 	viper.SetDefault("gemini_model", "gemini-3.1-flash-lite")
 	viper.SetDefault("batch_size", 5)
 	viper.SetDefault("dbname", "news.db")
+	viper.SetDefault("log_file", "newsagg.log")
 
 	viper.SetConfigName("config")
 	viper.SetConfigType("yaml")
@@ -37,5 +39,6 @@ func LoadConfig() (*Config, error) {
 		GeminiModel:    viper.GetString("gemini_model"),
 		BatchSize:      viper.GetInt("batch_size"),
 		DBName:         viper.GetString("dbname"),
+		LogFile:        viper.GetString("log_file"),
 	}, nil
 }
