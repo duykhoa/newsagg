@@ -26,5 +26,4 @@ type Story struct {
 	RawContent     sql.NullString
 	Recap          sql.NullString
 	FullContentTui sql.NullString
-	CreatedAt      sql.NullTime
 }

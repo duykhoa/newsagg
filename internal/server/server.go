@@ -27,6 +27,6 @@ func (s *Server) GetStoriesBySource(ctx context.Context, sourceID int64, limit, 
 	})
 }
 
-func (s *Server) GetStoryDetail(ctx context.Context, storyID int64) (db.GetStoryDetailRow, error) {
+func (s *Server) GetStoryDetail(ctx context.Context, storyID int64) (db.Story, error) {
 	return s.db.GetStoryDetail(ctx, storyID)
 }

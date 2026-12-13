@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"log"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -15,6 +17,7 @@ import (
 	"news-terminal/internal/recap"
 	"news-terminal/internal/scraper"
 	"news-terminal/internal/server"
+	"news-terminal/internal/tui"
 )
 
 func main() {
@@ -41,7 +44,20 @@ func main() {
 	dbInstance := db.NewDB(conn)
 	srv := server.NewServer(dbInstance)
 
-	ctx := context.Background()
+	// Create context that can be cancelled for graceful shutdown
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Set up signal handling for graceful shutdown
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		log.Println("Shutdown signal received, stopping...")
+		cancel()
+	}()
+
+	// Stage 1: Initial startup sync
 	sources, err := srv.GetSources(ctx)
 	if err != nil || len(sources) == 0 {
 		log.Println("Performing initial startup sync...")
@@ -49,6 +65,14 @@ func main() {
 	}
 
 	log.Println("Server ready with initial sync complete.")
+
+	// Run TUI (blocking call)
+	tuiApp := tui.NewTUI(srv)
+	if err := tuiApp.Run(); err != nil {
+		log.Fatalf("TUI error: %v", err)
+	}
+
+	log.Println("Shutdown complete.")
 }
 
 func runInitialSync(db *db.DB, cfg *config.Config) {
@@ -59,6 +83,11 @@ func runInitialSync(db *db.DB, cfg *config.Config) {
 		{"Hacker News", scraper.FetchHackerNews},
 		{"Lobsters", scraper.FetchLobsters},
 		{"TLDR", scraper.FetchTLDR},
+	}
+
+	provider, err := recap.NewProvider(cfg.Provider, cfg.OllamaEndpoint, cfg.OllamaModel, cfg.GeminiAPIKey, cfg.GeminiModel)
+	if err != nil {
+		log.Printf("Failed to initialize LLM provider: %v", err)
 	}
 
 	for _, src := range syncSources {
@@ -74,10 +103,26 @@ func runInitialSync(db *db.DB, cfg *config.Config) {
 			continue
 		}
 
-		_ = recap.GenerateSummaries(cfg.Provider, cfg.OllamaEndpoint, cfg.OllamaModel, cfg.GeminiAPIKey, cfg.GeminiModel, stories, cfg.BatchSize)
+		// Generate summaries if provider is available
+		if provider != nil {
+			summaries, err := provider.GenerateSummaries(stories)
+			if err != nil {
+				log.Printf("Failed to generate summaries for %s: %v", src.name, err)
+			} else {
+				for i := range stories {
+					if i < len(summaries) {
+						stories[i].Recap = summaries[i]
+					}
+				}
+			}
+		}
+
 		for _, s := range stories {
-			_ = db.SaveStory(s, sourceID)
+			if err := db.SaveStory(s, sourceID); err != nil {
+				log.Printf("Failed to save story %s: %v", s.URL, err)
+			}
 		}
 		_ = db.UpdateSourceRefreshTime(sourceID, time.Now())
+		log.Printf("Initial sync completed for %s: %d stories", src.name, len(stories))
 	}
 }

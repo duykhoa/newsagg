@@ -54,7 +54,7 @@ func (q *Queries) GetSources(ctx context.Context) ([]Source, error) {
 }
 
 const getStoriesBySource = `-- name: GetStoriesBySource :many
-SELECT title, url, story_url, points, recap, full_content_tui FROM stories WHERE source_id = ? ORDER BY id DESC LIMIT ? OFFSET ?
+SELECT id, title, url, story_url, points, published_at, recap, full_content_tui FROM stories WHERE source_id = ? ORDER BY id DESC LIMIT ? OFFSET ?
 `
 
 type GetStoriesBySourceParams struct {
@@ -64,10 +64,12 @@ type GetStoriesBySourceParams struct {
 }
 
 type GetStoriesBySourceRow struct {
+	ID             int64
 	Title          string
 	Url            string
 	StoryUrl       string
 	Points         sql.NullInt64
+	PublishedAt    sql.NullTime
 	Recap          sql.NullString
 	FullContentTui sql.NullString
 }
@@ -82,10 +84,12 @@ func (q *Queries) GetStoriesBySource(ctx context.Context, arg GetStoriesBySource
 	for rows.Next() {
 		var i GetStoriesBySourceRow
 		if err := rows.Scan(
+			&i.ID,
 			&i.Title,
 			&i.Url,
 			&i.StoryUrl,
 			&i.Points,
+			&i.PublishedAt,
 			&i.Recap,
 			&i.FullContentTui,
 		); err != nil {
@@ -106,22 +110,9 @@ const getStoryDetail = `-- name: GetStoryDetail :one
 SELECT id, source_id, title, url, story_url, points, published_at, raw_content, recap, full_content_tui FROM stories WHERE id = ?
 `
 
-type GetStoryDetailRow struct {
-	ID             int64
-	SourceID       sql.NullInt64
-	Title          string
-	Url            string
-	StoryUrl       string
-	Points         sql.NullInt64
-	PublishedAt    sql.NullTime
-	RawContent     sql.NullString
-	Recap          sql.NullString
-	FullContentTui sql.NullString
-}
-
-func (q *Queries) GetStoryDetail(ctx context.Context, id int64) (GetStoryDetailRow, error) {
+func (q *Queries) GetStoryDetail(ctx context.Context, id int64) (Story, error) {
 	row := q.db.QueryRowContext(ctx, getStoryDetail, id)
-	var i GetStoryDetailRow
+	var i Story
 	err := row.Scan(
 		&i.ID,
 		&i.SourceID,
