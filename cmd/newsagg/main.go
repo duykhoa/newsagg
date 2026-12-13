@@ -7,17 +7,14 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	_ "modernc.org/sqlite"
 
 	"news-terminal/internal/config"
 	"news-terminal/internal/db"
-	"news-terminal/internal/model"
-	"news-terminal/internal/recap"
-	"news-terminal/internal/scraper"
 	"news-terminal/internal/server"
 	"news-terminal/internal/tui"
+	"news-terminal/internal/worker"
 )
 
 func main() {
@@ -26,7 +23,9 @@ func main() {
 		log.Printf("Error loading config, using defaults: %v", err)
 	}
 
-	conn, err := sql.Open("sqlite", cfg.DBName)
+	// busy_timeout + WAL let the background worker write while the TUI reads.
+	dsn := "file:" + cfg.DBName + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+	conn, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		log.Fatalf("Failed to open database: %v", err)
 	}
@@ -57,72 +56,24 @@ func main() {
 		cancel()
 	}()
 
-	// Stage 1: Initial startup sync
-	sources, err := srv.GetSources(ctx)
-	if err != nil || len(sources) == 0 {
-		log.Println("Performing initial startup sync...")
-		runInitialSync(dbInstance, cfg)
+	// Start the background scheduler. Existing jobs keep their persisted
+	// next_run_at, so a restart does not re-fetch sources that are still fresh.
+	w, err := worker.NewWorker(dbInstance, cfg)
+	if err != nil {
+		log.Fatalf("Failed to initialize worker: %v", err)
 	}
+	if err := w.Start(ctx); err != nil {
+		log.Fatalf("Failed to start worker: %v", err)
+	}
+	defer w.Stop()
 
-	log.Println("Server ready with initial sync complete.")
+	log.Println("Server ready. Refreshes run in the background; press r in the TUI to refresh.")
 
 	// Run TUI (blocking call)
-	tuiApp := tui.NewTUI(srv)
+	tuiApp := tui.NewTUI(srv, w)
 	if err := tuiApp.Run(); err != nil {
 		log.Fatalf("TUI error: %v", err)
 	}
 
 	log.Println("Shutdown complete.")
-}
-
-func runInitialSync(db *db.DB, cfg *config.Config) {
-	syncSources := []struct {
-		name    string
-		fetchFn func(int) ([]model.Story, error)
-	}{
-		{"Hacker News", scraper.FetchHackerNews},
-		{"Lobsters", scraper.FetchLobsters},
-		{"TLDR", scraper.FetchTLDR},
-	}
-
-	provider, err := recap.NewProvider(cfg.Provider, cfg.OllamaEndpoint, cfg.OllamaModel, cfg.GeminiAPIKey, cfg.GeminiModel)
-	if err != nil {
-		log.Printf("Failed to initialize LLM provider: %v", err)
-	}
-
-	for _, src := range syncSources {
-		stories, err := src.fetchFn(cfg.BatchSize)
-		if err != nil {
-			log.Printf("Failed to fetch from %s: %v", src.name, err)
-			continue
-		}
-
-		sourceID, err := db.UpsertSource(src.name, 14400)
-		if err != nil {
-			log.Printf("Failed to upsert source %s: %v", src.name, err)
-			continue
-		}
-
-		// Generate summaries if provider is available
-		if provider != nil {
-			summaries, err := provider.GenerateSummaries(stories)
-			if err != nil {
-				log.Printf("Failed to generate summaries for %s: %v", src.name, err)
-			} else {
-				for i := range stories {
-					if i < len(summaries) {
-						stories[i].Recap = summaries[i]
-					}
-				}
-			}
-		}
-
-		for _, s := range stories {
-			if err := db.SaveStory(s, sourceID); err != nil {
-				log.Printf("Failed to save story %s: %v", s.URL, err)
-			}
-		}
-		_ = db.UpdateSourceRefreshTime(sourceID, time.Now())
-		log.Printf("Initial sync completed for %s: %d stories", src.name, len(stories))
-	}
 }

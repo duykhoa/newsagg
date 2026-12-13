@@ -21,3 +21,35 @@ SELECT id, name, last_refreshed_at, refresh_interval FROM sources;
 
 -- name: GetStoryDetail :one
 SELECT id, source_id, title, url, story_url, points, published_at, raw_content, recap, full_content_tui FROM stories WHERE id = ?;
+
+-- name: SeedJob :exec
+INSERT INTO jobs (source_id, refresh_interval, state, next_run_at, retry_count, updated_at)
+VALUES (?, ?, 'idle', ?, 0, ?)
+ON CONFLICT (source_id) DO UPDATE SET refresh_interval = excluded.refresh_interval;
+
+-- name: GetJobs :many
+SELECT j.source_id, s.name, j.refresh_interval, j.state, j.last_run_at, j.last_success_at, j.next_run_at, j.last_error, j.retry_count, j.updated_at
+FROM jobs j
+JOIN sources s ON s.id = j.source_id
+ORDER BY s.id;
+
+-- name: ClaimJob :execrows
+UPDATE jobs SET state = 'running', last_run_at = ?, updated_at = ?
+WHERE source_id = ? AND state <> 'running';
+
+-- name: MarkJobSuccess :exec
+UPDATE jobs SET state = 'success', last_error = NULL, retry_count = 0,
+	last_success_at = ?, next_run_at = ?, updated_at = ?
+WHERE source_id = ?;
+
+-- name: MarkJobFailed :exec
+UPDATE jobs SET state = 'failed', last_error = ?, retry_count = ?, next_run_at = ?, updated_at = ?
+WHERE source_id = ?;
+
+-- name: RequeueJobByName :exec
+UPDATE jobs SET next_run_at = ?, updated_at = ?
+WHERE source_id = (SELECT id FROM sources WHERE name = ?);
+
+-- name: ResetInterruptedJobs :exec
+UPDATE jobs SET state = 'failed', last_error = 'interrupted by shutdown', next_run_at = ?, updated_at = ?
+WHERE state = 'running';

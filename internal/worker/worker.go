@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -13,6 +14,13 @@ import (
 	"news-terminal/internal/model"
 	"news-terminal/internal/recap"
 	"news-terminal/internal/scraper"
+)
+
+const (
+	// schedulerTick controls how often the DB is checked for due jobs.
+	schedulerTick = 30 * time.Second
+	backoffBase   = 5 * time.Second
+	backoffMax    = 5 * time.Minute
 )
 
 // SourceDef describes a news source and how to fetch it.
@@ -29,16 +37,39 @@ var DefaultSources = []SourceDef{
 	{Name: "TLDR", FetchFn: scraper.FetchTLDR, RefreshInterval: 4 * time.Hour},
 }
 
-// Worker manages multiple source workers.
+// Job is an immutable snapshot of a persisted refresh job.
+type Job struct {
+	SourceID        int64
+	SourceName      string
+	State           string
+	LastRun         time.Time
+	LastSuccess     time.Time
+	NextRun         time.Time
+	LastError       string
+	RetryCount      int
+	RefreshInterval time.Duration
+}
+
+// IsRunning reports whether the job is currently being executed.
+func (j Job) IsRunning() bool { return j.State == "running" }
+
+// Worker runs scheduled refreshes for all sources and persists their state.
 type Worker struct {
 	db       *db.DB
 	cfg      *config.Config
-	workers  []*SourceWorker
 	provider recap.Provider
+
 	stopCh   chan struct{}
-	wg       sync.WaitGroup
+	wakeCh   chan struct{}
+	stopOnce sync.Once
+
+	mu      sync.Mutex
+	running map[int64]bool
+
+	wg sync.WaitGroup
 }
 
+// NewWorker creates a worker. It does not start any goroutines.
 func NewWorker(database *db.DB, cfg *config.Config) (*Worker, error) {
 	provider, err := recap.NewProvider(cfg.Provider, cfg.OllamaEndpoint, cfg.OllamaModel, cfg.GeminiAPIKey, cfg.GeminiModel)
 	if err != nil {
@@ -50,262 +81,330 @@ func NewWorker(database *db.DB, cfg *config.Config) (*Worker, error) {
 		cfg:      cfg,
 		provider: provider,
 		stopCh:   make(chan struct{}),
+		wakeCh:   make(chan struct{}, 1),
+		running:  make(map[int64]bool),
 	}, nil
 }
 
-// Start initializes and starts all source workers.
+// Start seeds source/job rows and launches the scheduler.
 func (w *Worker) Start(ctx context.Context) error {
+	now := time.Now()
+
+	// Existing sources may already have been refreshed before the jobs table
+	// existed. Use last_refreshed_at to avoid an unnecessary fetch on upgrade.
+	existing := make(map[string]db.Source)
+	if sources, err := w.db.GetSources(ctx); err == nil {
+		for _, src := range sources {
+			existing[src.Name] = src
+		}
+	}
+
 	for _, src := range DefaultSources {
 		sourceID, err := w.db.UpsertSource(src.Name, int(src.RefreshInterval.Seconds()))
 		if err != nil {
-			log.Printf("Failed to upsert source %s: %v", src.Name, err)
+			log.Printf("worker: failed to upsert source %s: %v", src.Name, err)
 			continue
 		}
 
-		sw := NewSourceWorker(
-			src.Name,
-			sourceID,
-			src.RefreshInterval,
-			w.db,
-			w.cfg,
-			src.FetchFn,
-			w.provider,
-		)
-		w.workers = append(w.workers, sw)
-		sw.Start(ctx)
+		nextRun := now
+		if prev, ok := existing[src.Name]; ok && prev.LastRefreshedAt.Valid {
+			if candidate := prev.LastRefreshedAt.Time.Add(src.RefreshInterval); candidate.After(now) {
+				nextRun = candidate
+			}
+		}
+
+		if err := w.db.SeedJob(ctx, db.SeedJobParams{
+			SourceID:        sourceID,
+			RefreshInterval: int64(src.RefreshInterval.Seconds()),
+			NextRunAt:       nextRun,
+			UpdatedAt:       now,
+		}); err != nil {
+			log.Printf("worker: failed to seed job for %s: %v", src.Name, err)
+		}
 	}
 
+	// A job left in "running" at boot means the previous process died mid-run.
+	if err := w.db.ResetInterruptedJobs(ctx, db.ResetInterruptedJobsParams{
+		NextRunAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		log.Printf("worker: failed to reset interrupted jobs: %v", err)
+	}
+
+	w.wg.Add(1)
+	go w.run(ctx)
 	return nil
 }
 
-// Stop gracefully stops all workers.
+// Stop signals the scheduler to stop and waits for in-flight jobs. It gives
+// them a bounded window so a hung network call cannot block shutdown; any job
+// still running is recovered via ResetInterruptedJobs on the next start.
 func (w *Worker) Stop() {
-	for _, sw := range w.workers {
-		sw.Stop()
-	}
-	w.wg.Wait()
-}
+	w.stopOnce.Do(func() { close(w.stopCh) })
 
-// GetJobs returns the current state of all jobs.
-func (w *Worker) GetJobs() []*Job {
-	jobs := make([]*Job, len(w.workers))
-	for i, sw := range w.workers {
-		jobs[i] = sw.GetJob()
-	}
-	return jobs
-}
+	done := make(chan struct{})
+	go func() {
+		w.wg.Wait()
+		close(done)
+	}()
 
-// TriggerRefresh manually triggers a refresh for a specific source.
-func (w *Worker) TriggerRefresh(sourceName string) {
-	for _, sw := range w.workers {
-		if sw.job.SourceName == sourceName {
-			sw.job.mu.Lock()
-			sw.job.NextRun = time.Now()
-			sw.job.mu.Unlock()
-			break
-		}
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		log.Println("worker: timed out waiting for in-flight jobs; they will be requeued on next start")
 	}
 }
 
-// SourceWorker handles fetching and processing for a single source.
-type SourceWorker struct {
-	job      *Job
-	db       *db.DB
-	cfg      *config.Config
-	fetchFn  func(limit int) ([]model.Story, error)
-	provider recap.Provider
-	stopCh   chan struct{}
-	wg       sync.WaitGroup
-}
+func (w *Worker) run(ctx context.Context) {
+	defer w.wg.Done()
 
-func NewSourceWorker(
-	sourceName string,
-	sourceID int64,
-	refreshInterval time.Duration,
-	database *db.DB,
-	cfg *config.Config,
-	fetchFn func(limit int) ([]model.Story, error),
-	provider recap.Provider,
-) *SourceWorker {
-	return &SourceWorker{
-		job:      NewJob(sourceName, sourceID, refreshInterval),
-		db:       database,
-		cfg:      cfg,
-		fetchFn:  fetchFn,
-		provider: provider,
-		stopCh:   make(chan struct{}),
-	}
-}
-
-func (sw *SourceWorker) Start(ctx context.Context) {
-	sw.wg.Add(1)
-	go sw.run(ctx)
-}
-
-func (sw *SourceWorker) Stop() {
-	close(sw.stopCh)
-	sw.wg.Wait()
-}
-
-func (sw *SourceWorker) GetJob() *Job {
-	return sw.job
-}
-
-func (sw *SourceWorker) run(ctx context.Context) {
-	defer sw.wg.Done()
-
-	ticker := time.NewTicker(10 * time.Second)
+	ticker := time.NewTicker(schedulerTick)
 	defer ticker.Stop()
 
+	w.dispatch(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-sw.stopCh:
+		case <-w.stopCh:
 			return
+		case <-w.wakeCh:
+			w.dispatch(ctx)
 		case <-ticker.C:
-			if sw.job.CanRun() {
-				sw.executeJob(ctx)
-			}
+			w.dispatch(ctx)
 		}
 	}
 }
 
-func (sw *SourceWorker) executeJob(ctx context.Context) {
-	sw.job.MarkRunning()
-
-	stories, err := sw.fetchFn(sw.cfg.BatchSize)
-	if err != nil {
-		sw.job.MarkFailed(fmt.Errorf("fetch failed: %w", err))
+func (w *Worker) dispatch(ctx context.Context) {
+	if ctx.Err() != nil {
 		return
+	}
+
+	jobs, err := w.db.GetJobs(context.Background())
+	if err != nil {
+		log.Printf("worker: failed to load jobs: %v", err)
+		return
+	}
+
+	now := time.Now()
+	for _, job := range jobs {
+		if job.State == "running" || job.NextRunAt.After(now) {
+			continue
+		}
+		if !w.markRunning(job.SourceID) {
+			continue
+		}
+
+		j := job
+		w.wg.Add(1)
+		go func() {
+			defer w.wg.Done()
+			defer w.unmarkRunning(j.SourceID)
+			w.executeJob(ctx, j)
+		}()
+	}
+}
+
+func (w *Worker) executeJob(ctx context.Context, job db.GetJobsRow) {
+	now := time.Now()
+	claimed, err := w.db.ClaimJob(context.Background(), db.ClaimJobParams{
+		LastRunAt: sql.NullTime{Time: now, Valid: true},
+		UpdatedAt: now,
+		SourceID:  job.SourceID,
+	})
+	if err != nil {
+		log.Printf("worker: failed to claim job %s: %v", job.Name, err)
+		return
+	}
+	if claimed == 0 {
+		return
+	}
+
+	fetchFn := fetchFnFor(job.Name)
+	if fetchFn == nil {
+		w.failJob(job, fmt.Errorf("no fetcher for source %q", job.Name))
+		return
+	}
+
+	stories, err := fetchFn(w.cfg.BatchSize)
+	if err != nil {
+		w.failJob(job, fmt.Errorf("fetch failed: %w", err))
+		return
+	}
+
+	if w.provider != nil && len(stories) > 0 {
+		summaries, serr := w.provider.GenerateSummaries(stories)
+		if serr != nil {
+			log.Printf("worker: failed to generate summaries for %s: %v", job.Name, serr)
+		} else {
+			for i := range stories {
+				if i < len(summaries) {
+					stories[i].Recap = summaries[i]
+				}
+			}
+		}
 	}
 
 	for _, story := range stories {
 		select {
 		case <-ctx.Done():
-			sw.job.MarkFailed(errors.New("job cancelled"))
+			w.failJob(job, errors.New("job cancelled"))
 			return
 		default:
 		}
 
-		if story.URL != "" {
-			if raw, err := scraper.FetchRawContent(story.URL); err == nil {
-				if tuiContent, err := sw.provider.GenerateFullContentTUI(story.Title, story.URL, raw); err == nil {
-					story.FullContentTui = tuiContent
-				}
-			}
-		}
-
-		if err := sw.db.SaveStory(story, sw.job.SourceID); err != nil {
-			sw.job.MarkFailed(fmt.Errorf("save story failed: %w", err))
+		if err := w.db.SaveStory(story, job.SourceID); err != nil {
+			w.failJob(job, fmt.Errorf("save story failed: %w", err))
 			return
 		}
 	}
 
-	if err := sw.db.UpdateSourceRefreshTime(sw.job.SourceID, time.Now()); err != nil {
-		sw.job.MarkFailed(fmt.Errorf("update refresh time failed: %w", err))
+	now = time.Now()
+	if err := w.db.UpdateSourceRefreshTime(job.SourceID, now); err != nil {
+		w.failJob(job, fmt.Errorf("update refresh time failed: %w", err))
 		return
 	}
 
-	sw.job.MarkSuccess()
+	interval := time.Duration(job.RefreshInterval) * time.Second
+	if interval <= 0 {
+		interval = 4 * time.Hour
+	}
+	next := now.Add(interval)
+
+	if err := w.db.MarkJobSuccess(context.Background(), db.MarkJobSuccessParams{
+		LastSuccessAt: sql.NullTime{Time: now, Valid: true},
+		NextRunAt:     next,
+		UpdatedAt:     now,
+		SourceID:      job.SourceID,
+	}); err != nil {
+		log.Printf("worker: failed to mark job success for %s: %v", job.Name, err)
+		return
+	}
+
+	log.Printf("worker: refreshed %s (%d stories), next run %s", job.Name, len(stories), next.Format(time.RFC3339))
 }
 
-// Job is the state of a single source's refresh task.
-type Job struct {
-	SourceName      string
-	SourceID        int64
-	State           JobState
-	Error           error
-	LastRun         time.Time
-	NextRun         time.Time
-	RetryCount      int
-	MaxRetries      int
-	BackoffBase     time.Duration
-	RefreshInterval time.Duration
+func (w *Worker) failJob(job db.GetJobsRow, cause error) {
+	now := time.Now()
+	retry := int(job.RetryCount) + 1
+	next := now.Add(backoffDelay(retry))
 
-	mu sync.RWMutex
+	log.Printf("worker: job %s failed (attempt %d): %v; retry at %s", job.Name, retry, cause, next.Format(time.RFC3339))
+
+	if err := w.db.MarkJobFailed(context.Background(), db.MarkJobFailedParams{
+		LastError:  sql.NullString{String: cause.Error(), Valid: true},
+		RetryCount: int64(retry),
+		NextRunAt:  next,
+		UpdatedAt:  now,
+		SourceID:   job.SourceID,
+	}); err != nil {
+		log.Printf("worker: failed to mark job failed for %s: %v", job.Name, err)
+	}
 }
 
-type JobState int
+// TriggerRefresh makes a source due immediately and wakes the scheduler.
+func (w *Worker) TriggerRefresh(sourceName string) {
+	now := time.Now()
+	if err := w.db.RequeueJobByName(context.Background(), db.RequeueJobByNameParams{
+		NextRunAt: now,
+		UpdatedAt: now,
+		Name:      sourceName,
+	}); err != nil {
+		log.Printf("worker: failed to trigger refresh for %s: %v", sourceName, err)
+		return
+	}
 
-const (
-	StateIdle JobState = iota
-	StateRunning
-	StateSuccess
-	StateFailed
-)
-
-func (s JobState) String() string {
-	switch s {
-	case StateIdle:
-		return "idle"
-	case StateRunning:
-		return "running"
-	case StateSuccess:
-		return "success"
-	case StateFailed:
-		return "failed"
+	select {
+	case w.wakeCh <- struct{}{}:
 	default:
-		return "unknown"
 	}
 }
 
-func NewJob(sourceName string, sourceID int64, refreshInterval time.Duration) *Job {
-	return &Job{
-		SourceName:      sourceName,
-		SourceID:        sourceID,
-		State:           StateIdle,
-		MaxRetries:      3,
-		BackoffBase:     5 * time.Second,
-		RefreshInterval: refreshInterval,
-		NextRun:         time.Now(),
+// GetJobs returns a snapshot of all persisted jobs.
+func (w *Worker) GetJobs() []Job {
+	rows, err := w.db.GetJobs(context.Background())
+	if err != nil {
+		log.Printf("worker: failed to load jobs: %v", err)
+		return nil
 	}
-}
 
-func (j *Job) GetState() JobState {
-	j.mu.RLock()
-	defer j.mu.RUnlock()
-	return j.State
-}
-
-func (j *Job) GetError() error {
-	j.mu.RLock()
-	defer j.mu.RUnlock()
-	return j.Error
-}
-
-func (j *Job) CanRun() bool {
-	j.mu.RLock()
-	defer j.mu.RUnlock()
-	return j.State != StateRunning && time.Now().After(j.NextRun)
-}
-
-func (j *Job) MarkRunning() {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	j.State = StateRunning
-	j.LastRun = time.Now()
-}
-
-func (j *Job) MarkSuccess() {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	j.State = StateSuccess
-	j.Error = nil
-	j.RetryCount = 0
-	j.NextRun = time.Now().Add(j.RefreshInterval)
-}
-
-func (j *Job) MarkFailed(err error) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	j.State = StateFailed
-	j.Error = err
-	j.RetryCount++
-
-	backoff := j.BackoffBase * time.Duration(1<<uint(j.RetryCount-1))
-	if backoff > 5*time.Minute {
-		backoff = 5 * time.Minute
+	jobs := make([]Job, 0, len(rows))
+	for _, row := range rows {
+		jobs = append(jobs, Job{
+			SourceID:        row.SourceID,
+			SourceName:      row.Name,
+			State:           row.State,
+			LastRun:         nullTime(row.LastRunAt),
+			LastSuccess:     nullTime(row.LastSuccessAt),
+			NextRun:         row.NextRunAt,
+			LastError:       nullString(row.LastError),
+			RetryCount:      int(row.RetryCount),
+			RefreshInterval: time.Duration(row.RefreshInterval) * time.Second,
+		})
 	}
-	j.NextRun = time.Now().Add(backoff)
+	return jobs
+}
+
+// GetJob returns the job for a source name.
+func (w *Worker) GetJob(sourceName string) (Job, bool) {
+	for _, job := range w.GetJobs() {
+		if job.SourceName == sourceName {
+			return job, true
+		}
+	}
+	return Job{}, false
+}
+
+func (w *Worker) markRunning(sourceID int64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.running[sourceID] {
+		return false
+	}
+	w.running[sourceID] = true
+	return true
+}
+
+func (w *Worker) unmarkRunning(sourceID int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.running, sourceID)
+}
+
+func fetchFnFor(name string) func(limit int) ([]model.Story, error) {
+	for _, src := range DefaultSources {
+		if src.Name == name {
+			return src.FetchFn
+		}
+	}
+	return nil
+}
+
+func backoffDelay(retry int) time.Duration {
+	if retry < 1 {
+		retry = 1
+	}
+	if retry > 20 {
+		return backoffMax
+	}
+	delay := backoffBase * time.Duration(int64(1)<<uint(retry-1))
+	if delay <= 0 || delay > backoffMax {
+		return backoffMax
+	}
+	return delay
+}
+
+func nullTime(v sql.NullTime) time.Time {
+	if !v.Valid {
+		return time.Time{}
+	}
+	return v.Time
+}
+
+func nullString(v sql.NullString) string {
+	if !v.Valid {
+		return ""
+	}
+	return v.String
 }

@@ -1,4 +1,4 @@
 .aider*
 config.yaml
-news.db
+news.db*
 bin/

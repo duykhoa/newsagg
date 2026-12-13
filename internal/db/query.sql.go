@@ -8,7 +8,81 @@ package db
 import (
 	"context"
 	"database/sql"
+	"time"
 )
+
+const claimJob = `-- name: ClaimJob :execrows
+UPDATE jobs SET state = 'running', last_run_at = ?, updated_at = ?
+WHERE source_id = ? AND state <> 'running'
+`
+
+type ClaimJobParams struct {
+	LastRunAt sql.NullTime
+	UpdatedAt time.Time
+	SourceID  int64
+}
+
+func (q *Queries) ClaimJob(ctx context.Context, arg ClaimJobParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, claimJob, arg.LastRunAt, arg.UpdatedAt, arg.SourceID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const getJobs = `-- name: GetJobs :many
+SELECT j.source_id, s.name, j.refresh_interval, j.state, j.last_run_at, j.last_success_at, j.next_run_at, j.last_error, j.retry_count, j.updated_at
+FROM jobs j
+JOIN sources s ON s.id = j.source_id
+ORDER BY s.id
+`
+
+type GetJobsRow struct {
+	SourceID        int64
+	Name            string
+	RefreshInterval int64
+	State           string
+	LastRunAt       sql.NullTime
+	LastSuccessAt   sql.NullTime
+	NextRunAt       time.Time
+	LastError       sql.NullString
+	RetryCount      int64
+	UpdatedAt       time.Time
+}
+
+func (q *Queries) GetJobs(ctx context.Context) ([]GetJobsRow, error) {
+	rows, err := q.db.QueryContext(ctx, getJobs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []GetJobsRow
+	for rows.Next() {
+		var i GetJobsRow
+		if err := rows.Scan(
+			&i.SourceID,
+			&i.Name,
+			&i.RefreshInterval,
+			&i.State,
+			&i.LastRunAt,
+			&i.LastSuccessAt,
+			&i.NextRunAt,
+			&i.LastError,
+			&i.RetryCount,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
 
 const getSourceIDByName = `-- name: GetSourceIDByName :one
 SELECT id FROM sources WHERE name = ?
@@ -128,6 +202,84 @@ func (q *Queries) GetStoryDetail(ctx context.Context, id int64) (Story, error) {
 	return i, err
 }
 
+const markJobFailed = `-- name: MarkJobFailed :exec
+UPDATE jobs SET state = 'failed', last_error = ?, retry_count = ?, next_run_at = ?, updated_at = ?
+WHERE source_id = ?
+`
+
+type MarkJobFailedParams struct {
+	LastError  sql.NullString
+	RetryCount int64
+	NextRunAt  time.Time
+	UpdatedAt  time.Time
+	SourceID   int64
+}
+
+func (q *Queries) MarkJobFailed(ctx context.Context, arg MarkJobFailedParams) error {
+	_, err := q.db.ExecContext(ctx, markJobFailed,
+		arg.LastError,
+		arg.RetryCount,
+		arg.NextRunAt,
+		arg.UpdatedAt,
+		arg.SourceID,
+	)
+	return err
+}
+
+const markJobSuccess = `-- name: MarkJobSuccess :exec
+UPDATE jobs SET state = 'success', last_error = NULL, retry_count = 0,
+	last_success_at = ?, next_run_at = ?, updated_at = ?
+WHERE source_id = ?
+`
+
+type MarkJobSuccessParams struct {
+	LastSuccessAt sql.NullTime
+	NextRunAt     time.Time
+	UpdatedAt     time.Time
+	SourceID      int64
+}
+
+func (q *Queries) MarkJobSuccess(ctx context.Context, arg MarkJobSuccessParams) error {
+	_, err := q.db.ExecContext(ctx, markJobSuccess,
+		arg.LastSuccessAt,
+		arg.NextRunAt,
+		arg.UpdatedAt,
+		arg.SourceID,
+	)
+	return err
+}
+
+const requeueJobByName = `-- name: RequeueJobByName :exec
+UPDATE jobs SET next_run_at = ?, updated_at = ?
+WHERE source_id = (SELECT id FROM sources WHERE name = ?)
+`
+
+type RequeueJobByNameParams struct {
+	NextRunAt time.Time
+	UpdatedAt time.Time
+	Name      string
+}
+
+func (q *Queries) RequeueJobByName(ctx context.Context, arg RequeueJobByNameParams) error {
+	_, err := q.db.ExecContext(ctx, requeueJobByName, arg.NextRunAt, arg.UpdatedAt, arg.Name)
+	return err
+}
+
+const resetInterruptedJobs = `-- name: ResetInterruptedJobs :exec
+UPDATE jobs SET state = 'failed', last_error = 'interrupted by shutdown', next_run_at = ?, updated_at = ?
+WHERE state = 'running'
+`
+
+type ResetInterruptedJobsParams struct {
+	NextRunAt time.Time
+	UpdatedAt time.Time
+}
+
+func (q *Queries) ResetInterruptedJobs(ctx context.Context, arg ResetInterruptedJobsParams) error {
+	_, err := q.db.ExecContext(ctx, resetInterruptedJobs, arg.NextRunAt, arg.UpdatedAt)
+	return err
+}
+
 const saveStory = `-- name: SaveStory :exec
 INSERT INTO stories (source_id, title, url, story_url, points, recap, full_content_tui)
 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -153,6 +305,29 @@ func (q *Queries) SaveStory(ctx context.Context, arg SaveStoryParams) error {
 		arg.Points,
 		arg.Recap,
 		arg.FullContentTui,
+	)
+	return err
+}
+
+const seedJob = `-- name: SeedJob :exec
+INSERT INTO jobs (source_id, refresh_interval, state, next_run_at, retry_count, updated_at)
+VALUES (?, ?, 'idle', ?, 0, ?)
+ON CONFLICT (source_id) DO UPDATE SET refresh_interval = excluded.refresh_interval
+`
+
+type SeedJobParams struct {
+	SourceID        int64
+	RefreshInterval int64
+	NextRunAt       time.Time
+	UpdatedAt       time.Time
+}
+
+func (q *Queries) SeedJob(ctx context.Context, arg SeedJobParams) error {
+	_, err := q.db.ExecContext(ctx, seedJob,
+		arg.SourceID,
+		arg.RefreshInterval,
+		arg.NextRunAt,
+		arg.UpdatedAt,
 	)
 	return err
 }

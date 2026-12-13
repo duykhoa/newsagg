@@ -9,6 +9,7 @@ import (
 
 	"news-terminal/internal/db"
 	"news-terminal/internal/server"
+	"news-terminal/internal/worker"
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
@@ -17,6 +18,7 @@ import (
 type TUI struct {
 	app              *tview.Application
 	server           *server.Server
+	jobs             *worker.Worker
 	ctx              context.Context
 	cancel           context.CancelFunc
 	selectedSourceID int64
@@ -34,18 +36,21 @@ type TUI struct {
 	loading          bool
 }
 
-func NewTUI(srv *server.Server) *TUI {
+func NewTUI(srv *server.Server, jobs *worker.Worker) *TUI {
 	ctx, cancel := context.WithCancel(context.Background())
 	app := tview.NewApplication()
 	return &TUI{
 		app:    app,
 		server: srv,
+		jobs:   jobs,
 		ctx:    ctx,
 		cancel: cancel,
 	}
 }
 
 func (t *TUI) Run() error {
+	defer t.cancel()
+
 	t.list = tview.NewList().
 		ShowSecondaryText(false).
 		SetSelectedFunc(func(index int, mainText string, secondaryText string, shortcut rune) {
@@ -74,7 +79,7 @@ func (t *TUI) Run() error {
 	t.statusBar = tview.NewTextView().
 		SetDynamicColors(true).
 		SetTextAlign(tview.AlignLeft)
-	t.statusBar.SetText(" [yellow]q/Ctrl-C[white]: Quit  [yellow]Esc[white]: Back  [yellow]o[white]: Open URL ")
+	t.statusBar.SetText(" [yellow]q/Ctrl-C[white]: Quit  [yellow]Esc[white]: Back/Focus Sources  [yellow]r[white]: Refresh  [yellow]o[white]: Open URL ")
 
 	t.flex = tview.NewFlex().
 		SetDirection(tview.FlexRow).
@@ -98,6 +103,13 @@ func (t *TUI) Run() error {
 				t.pages.SwitchToPage("main")
 				t.app.SetFocus(t.table)
 				return nil
+			} else if name == "main" {
+				if t.focusLeft {
+					// Already on sources list, maybe nothing or toggle back?
+				} else {
+					t.toggleFocus()
+					return nil
+				}
 			}
 		}
 
@@ -105,6 +117,14 @@ func (t *TUI) Run() error {
 			name, _ := t.pages.GetFrontPage()
 			if name == "main" {
 				t.app.Stop()
+				return nil
+			}
+		}
+
+		if event.Rune() == 'r' || event.Rune() == 'R' {
+			name, _ := t.pages.GetFrontPage()
+			if name == "main" {
+				t.refreshSelectedSource()
 				return nil
 			}
 		}
@@ -178,12 +198,20 @@ func (t *TUI) loadSources() {
 			}
 			t.sources = sources
 			t.list.Clear()
-			for _, s := range t.sources {
+			var hnIdx = -1
+			for i, s := range t.sources {
 				t.list.AddItem(s.Name, "", 0, nil)
+				if strings.EqualFold(s.Name, "Hacker News") {
+					hnIdx = i
+				}
 			}
 			if len(t.sources) > 0 {
-				t.list.SetCurrentItem(0)
-				t.selectedSourceID = t.sources[0].ID
+				targetIdx := 0
+				if hnIdx != -1 {
+					targetIdx = hnIdx
+				}
+				t.list.SetCurrentItem(targetIdx)
+				t.selectedSourceID = t.sources[targetIdx].ID
 				t.loadStories()
 			}
 			t.setStatus(fmt.Sprintf("Loaded %d sources", len(sources)))
@@ -201,6 +229,95 @@ func (t *TUI) selectSource(idx int) {
 	t.focusLeft = false
 	t.list.SetBorderColor(tcell.ColorWhite)
 	t.table.SetBorderColor(tcell.ColorYellow)
+}
+
+func (t *TUI) selectedSourceName() string {
+	for _, s := range t.sources {
+		if s.ID == t.selectedSourceID {
+			return s.Name
+		}
+	}
+	return ""
+}
+
+// refreshSelectedSource triggers a refresh for the selected source and waits
+// for it to finish before reloading the story list.
+func (t *TUI) refreshSelectedSource() {
+	if t.jobs == nil || t.selectedSourceID == 0 {
+		return
+	}
+
+	name := t.selectedSourceName()
+	if name == "" {
+		return
+	}
+
+	job, ok := t.jobs.GetJob(name)
+	if !ok {
+		t.setStatus("No refresh job registered for this source")
+		return
+	}
+
+	before := job.LastRun
+	if job.IsRunning() {
+		t.setStatus("Refresh already running - waiting...")
+		t.waitForRefresh(name, true, before)
+		return
+	}
+
+	t.jobs.TriggerRefresh(name)
+	t.setStatus("Refresh triggered - waiting...")
+	t.waitForRefresh(name, false, before)
+}
+
+// waitForRefresh polls the job state at a low frequency until the refresh
+// triggered manually by the user has finished, then reloads the stories.
+// This is a one-shot wait, not a background polling loop.
+func (t *TUI) waitForRefresh(sourceName string, alreadyRunning bool, before time.Time) {
+	go func() {
+		ctx, cancel := context.WithTimeout(t.ctx, 10*time.Minute)
+		defer cancel()
+
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				t.app.QueueUpdateDraw(func() {
+					t.setStatus("Refresh wait timed out - press r to reload")
+				})
+				return
+			case <-ticker.C:
+				job, ok := t.jobs.GetJob(sourceName)
+				if !ok {
+					return
+				}
+
+				if alreadyRunning {
+					if !job.IsRunning() {
+						t.finishRefresh(job)
+						return
+					}
+					continue
+				}
+
+				if job.LastRun.After(before) && !job.IsRunning() {
+					t.finishRefresh(job)
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (t *TUI) finishRefresh(job worker.Job) {
+	t.app.QueueUpdateDraw(func() {
+		if job.State == "failed" {
+			t.setStatus(fmt.Sprintf("Refresh failed: %s", job.LastError))
+		}
+		t.loadStories()
+	})
 }
 
 func (t *TUI) loadStories() {
@@ -253,6 +370,10 @@ func (t *TUI) loadStories() {
 			t.selectedRow = 0
 			if len(t.stories) > 0 {
 				t.table.Select(1, 0)
+			}
+			if len(stories) == 0 {
+				t.setStatus("No stories yet - press r to refresh")
+				return
 			}
 			t.setStatus(fmt.Sprintf("Loaded %d stories", len(stories)))
 		})

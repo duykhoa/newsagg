@@ -20,3 +20,15 @@ CREATE TABLE IF NOT EXISTS stories (
 );
 
 CREATE INDEX IF NOT EXISTS idx_stories_source_id ON stories(source_id);
+
+CREATE TABLE IF NOT EXISTS jobs (
+	source_id INTEGER PRIMARY KEY REFERENCES sources(id),
+	refresh_interval INTEGER NOT NULL,
+	state TEXT NOT NULL DEFAULT 'idle',
+	last_run_at DATETIME,
+	last_success_at DATETIME,
+	next_run_at DATETIME NOT NULL,
+	last_error TEXT,
+	retry_count INTEGER NOT NULL DEFAULT 0,
+	updated_at DATETIME NOT NULL
+);

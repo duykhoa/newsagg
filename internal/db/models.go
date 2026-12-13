@@ -6,7 +6,20 @@ package db
 
 import (
 	"database/sql"
+	"time"
 )
+
+type Job struct {
+	SourceID        int64
+	RefreshInterval int64
+	State           string
+	LastRunAt       sql.NullTime
+	LastSuccessAt   sql.NullTime
+	NextRunAt       time.Time
+	LastError       sql.NullString
+	RetryCount      int64
+	UpdatedAt       time.Time
+}
 
 type Source struct {
 	ID              int64
