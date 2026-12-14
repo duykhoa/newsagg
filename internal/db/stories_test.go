@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"testing"
+	"time"
 
 	"news-terminal/internal/model"
 )
@@ -77,5 +78,66 @@ func TestSaveStoryPreservesGeneratedContentOnUpsert(t *testing.T) {
 	}
 	if _, ok := urls[story.StoryURL]; !ok {
 		t.Errorf("expected %q in full-content URL set", story.StoryURL)
+	}
+}
+
+func TestSaveStoryPersistsAndBackfillsPublishedAt(t *testing.T) {
+	database := newTestDB(t)
+	ctx := context.Background()
+
+	sourceID, err := database.UpsertSource("Hacker News", 14400)
+	if err != nil {
+		t.Fatalf("upsert source: %v", err)
+	}
+
+	story := model.Story{
+		Title:    "A story",
+		URL:      "https://example.com/article",
+		StoryURL: "https://news.ycombinator.com/item?id=1",
+	}
+	if err := database.SaveStory(story, sourceID); err != nil {
+		t.Fatalf("save story without date: %v", err)
+	}
+
+	// A later refresh with a publication time must fill in the previously
+	// NULL published_at on the existing row.
+	story.PublishedAt = time.Date(2026, 12, 11, 18, 58, 55, 0, time.UTC)
+	if err := database.SaveStory(story, sourceID); err != nil {
+		t.Fatalf("upsert story with date: %v", err)
+	}
+
+	rows, err := database.GetStoriesBySource(ctx, GetStoriesBySourceParams{
+		SourceID: sql.NullInt64{Int64: sourceID, Valid: true},
+		Limit:    10,
+		Offset:   0,
+	})
+	if err != nil {
+		t.Fatalf("get stories: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("expected 1 story, got %d", len(rows))
+	}
+	if !rows[0].PublishedAt.Valid {
+		t.Fatal("published_at is NULL, want a timestamp")
+	}
+	if !rows[0].PublishedAt.Time.Equal(story.PublishedAt) {
+		t.Errorf("published_at = %s, want %s", rows[0].PublishedAt.Time, story.PublishedAt)
+	}
+
+	// An upsert without a date must not erase the stored timestamp.
+	story.PublishedAt = time.Time{}
+	if err := database.SaveStory(story, sourceID); err != nil {
+		t.Fatalf("upsert story without date: %v", err)
+	}
+	rows, err = database.GetStoriesBySource(ctx, GetStoriesBySourceParams{
+		SourceID: sql.NullInt64{Int64: sourceID, Valid: true},
+		Limit:    10,
+		Offset:   0,
+	})
+	if err != nil {
+		t.Fatalf("get stories: %v", err)
+	}
+	if !rows[0].PublishedAt.Valid || !rows[0].PublishedAt.Time.Equal(time.Date(2026, 12, 11, 18, 58, 55, 0, time.UTC)) {
+		t.Errorf("published_at was erased by date-less upsert: %#v", rows[0].PublishedAt)
 	}
 }

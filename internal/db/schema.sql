@@ -16,6 +16,8 @@ CREATE TABLE IF NOT EXISTS stories (
 	raw_content TEXT,
 	recap TEXT,
 	full_content_tui TEXT,
+	content_status TEXT NOT NULL DEFAULT 'pending',
+	content_error TEXT,
 	FOREIGN KEY (source_id) REFERENCES sources(id)
 );
 

@@ -128,7 +128,7 @@ func (q *Queries) GetSources(ctx context.Context) ([]Source, error) {
 }
 
 const getStoriesBySource = `-- name: GetStoriesBySource :many
-SELECT id, title, url, story_url, points, published_at, recap, full_content_tui FROM stories WHERE source_id = ? ORDER BY id DESC LIMIT ? OFFSET ?
+SELECT id, title, url, story_url, points, published_at, recap, full_content_tui, content_status, content_error FROM stories WHERE source_id = ? ORDER BY id DESC LIMIT ? OFFSET ?
 `
 
 type GetStoriesBySourceParams struct {
@@ -146,6 +146,8 @@ type GetStoriesBySourceRow struct {
 	PublishedAt    sql.NullTime
 	Recap          sql.NullString
 	FullContentTui sql.NullString
+	ContentStatus  string
+	ContentError   sql.NullString
 }
 
 func (q *Queries) GetStoriesBySource(ctx context.Context, arg GetStoriesBySourceParams) ([]GetStoriesBySourceRow, error) {
@@ -166,6 +168,8 @@ func (q *Queries) GetStoriesBySource(ctx context.Context, arg GetStoriesBySource
 			&i.PublishedAt,
 			&i.Recap,
 			&i.FullContentTui,
+			&i.ContentStatus,
+			&i.ContentError,
 		); err != nil {
 			return nil, err
 		}
@@ -181,7 +185,7 @@ func (q *Queries) GetStoriesBySource(ctx context.Context, arg GetStoriesBySource
 }
 
 const getStoryDetail = `-- name: GetStoryDetail :one
-SELECT id, source_id, title, url, story_url, points, published_at, raw_content, recap, full_content_tui FROM stories WHERE id = ?
+SELECT id, source_id, title, url, story_url, points, published_at, raw_content, recap, full_content_tui, content_status, content_error FROM stories WHERE id = ?
 `
 
 func (q *Queries) GetStoryDetail(ctx context.Context, id int64) (Story, error) {
@@ -198,6 +202,8 @@ func (q *Queries) GetStoryDetail(ctx context.Context, id int64) (Story, error) {
 		&i.RawContent,
 		&i.Recap,
 		&i.FullContentTui,
+		&i.ContentStatus,
+		&i.ContentError,
 	)
 	return i, err
 }
@@ -276,6 +282,15 @@ func (q *Queries) MarkJobSuccess(ctx context.Context, arg MarkJobSuccessParams) 
 	return err
 }
 
+const markStoryGenerating = `-- name: MarkStoryGenerating :exec
+UPDATE stories SET content_status = 'generating', content_error = NULL WHERE story_url = ?
+`
+
+func (q *Queries) MarkStoryGenerating(ctx context.Context, storyUrl string) error {
+	_, err := q.db.ExecContext(ctx, markStoryGenerating, storyUrl)
+	return err
+}
+
 const requeueJobByName = `-- name: RequeueJobByName :exec
 UPDATE jobs SET next_run_at = ?, updated_at = ?
 WHERE source_id = (SELECT id FROM sources WHERE name = ?)
@@ -308,10 +323,11 @@ func (q *Queries) ResetInterruptedJobs(ctx context.Context, arg ResetInterrupted
 }
 
 const saveStory = `-- name: SaveStory :exec
-INSERT INTO stories (source_id, title, url, story_url, points, raw_content, recap, full_content_tui)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO stories (source_id, title, url, story_url, points, published_at, raw_content, recap, full_content_tui)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (story_url) DO UPDATE SET
 	points = excluded.points,
+	published_at = COALESCE(excluded.published_at, stories.published_at),
 	raw_content = COALESCE(excluded.raw_content, stories.raw_content),
 	recap = COALESCE(excluded.recap, stories.recap),
 	full_content_tui = COALESCE(excluded.full_content_tui, stories.full_content_tui)
@@ -323,6 +339,7 @@ type SaveStoryParams struct {
 	Url            string
 	StoryUrl       string
 	Points         sql.NullInt64
+	PublishedAt    sql.NullTime
 	RawContent     sql.NullString
 	Recap          sql.NullString
 	FullContentTui sql.NullString
@@ -335,6 +352,7 @@ func (q *Queries) SaveStory(ctx context.Context, arg SaveStoryParams) error {
 		arg.Url,
 		arg.StoryUrl,
 		arg.Points,
+		arg.PublishedAt,
 		arg.RawContent,
 		arg.Recap,
 		arg.FullContentTui,
@@ -362,6 +380,34 @@ func (q *Queries) SeedJob(ctx context.Context, arg SeedJobParams) error {
 		arg.NextRunAt,
 		arg.UpdatedAt,
 	)
+	return err
+}
+
+const setStoryContentFailed = `-- name: SetStoryContentFailed :exec
+UPDATE stories SET content_status = 'failed', content_error = ? WHERE story_url = ?
+`
+
+type SetStoryContentFailedParams struct {
+	ContentError sql.NullString
+	StoryUrl     string
+}
+
+func (q *Queries) SetStoryContentFailed(ctx context.Context, arg SetStoryContentFailedParams) error {
+	_, err := q.db.ExecContext(ctx, setStoryContentFailed, arg.ContentError, arg.StoryUrl)
+	return err
+}
+
+const setStoryContentReady = `-- name: SetStoryContentReady :exec
+UPDATE stories SET full_content_tui = ?, content_status = 'ready', content_error = NULL WHERE story_url = ?
+`
+
+type SetStoryContentReadyParams struct {
+	FullContentTui sql.NullString
+	StoryUrl       string
+}
+
+func (q *Queries) SetStoryContentReady(ctx context.Context, arg SetStoryContentReadyParams) error {
+	_, err := q.db.ExecContext(ctx, setStoryContentReady, arg.FullContentTui, arg.StoryUrl)
 	return err
 }
 

@@ -1,5 +1,7 @@
 package model
 
+import "time"
+
 type Story struct {
 	Title          string
 	URL            string
@@ -7,6 +9,7 @@ type Story struct {
 	Source         string
 	Recap          string
 	Points         int
+	PublishedAt    time.Time
 	RawContent     string
 	FullContentTui string
 }

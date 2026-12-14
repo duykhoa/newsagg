@@ -9,10 +9,11 @@ SELECT id FROM sources WHERE name = ?;
 UPDATE sources SET last_refreshed_at = ? WHERE id = ?;
 
 -- name: SaveStory :exec
-INSERT INTO stories (source_id, title, url, story_url, points, raw_content, recap, full_content_tui)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO stories (source_id, title, url, story_url, points, published_at, raw_content, recap, full_content_tui)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (story_url) DO UPDATE SET
 	points = excluded.points,
+	published_at = COALESCE(excluded.published_at, stories.published_at),
 	raw_content = COALESCE(excluded.raw_content, stories.raw_content),
 	recap = COALESCE(excluded.recap, stories.recap),
 	full_content_tui = COALESCE(excluded.full_content_tui, stories.full_content_tui);
@@ -20,14 +21,23 @@ ON CONFLICT (story_url) DO UPDATE SET
 -- name: GetStoryURLsWithFullContent :many
 SELECT story_url FROM stories WHERE source_id = ? AND full_content_tui IS NOT NULL AND full_content_tui != '';
 
+-- name: MarkStoryGenerating :exec
+UPDATE stories SET content_status = 'generating', content_error = NULL WHERE story_url = ?;
+
+-- name: SetStoryContentReady :exec
+UPDATE stories SET full_content_tui = ?, content_status = 'ready', content_error = NULL WHERE story_url = ?;
+
+-- name: SetStoryContentFailed :exec
+UPDATE stories SET content_status = 'failed', content_error = ? WHERE story_url = ?;
+
 -- name: GetStoriesBySource :many
-SELECT id, title, url, story_url, points, published_at, recap, full_content_tui FROM stories WHERE source_id = ? ORDER BY id DESC LIMIT ? OFFSET ?;
+SELECT id, title, url, story_url, points, published_at, recap, full_content_tui, content_status, content_error FROM stories WHERE source_id = ? ORDER BY id DESC LIMIT ? OFFSET ?;
 
 -- name: GetSources :many
 SELECT id, name, last_refreshed_at, refresh_interval FROM sources;
 
 -- name: GetStoryDetail :one
-SELECT id, source_id, title, url, story_url, points, published_at, raw_content, recap, full_content_tui FROM stories WHERE id = ?;
+SELECT id, source_id, title, url, story_url, points, published_at, raw_content, recap, full_content_tui, content_status, content_error FROM stories WHERE id = ?;
 
 -- name: SeedJob :exec
 INSERT INTO jobs (source_id, refresh_interval, state, next_run_at, retry_count, updated_at)

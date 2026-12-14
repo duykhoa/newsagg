@@ -1,0 +1,74 @@
+package db
+
+import (
+	"database/sql"
+	"testing"
+
+	_ "modernc.org/sqlite"
+)
+
+func TestMigrateAddsContentStatusColumns(t *testing.T) {
+	conn, err := sql.Open("sqlite", "file:migrate_test?mode=memory&cache=shared")
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.Exec(`
+		CREATE TABLE sources (
+			id INTEGER PRIMARY KEY,
+			name TEXT NOT NULL UNIQUE,
+			last_refreshed_at DATETIME,
+			refresh_interval INTEGER
+		);
+		CREATE TABLE stories (
+			id INTEGER PRIMARY KEY,
+			source_id INTEGER,
+			title TEXT NOT NULL,
+			url TEXT NOT NULL,
+			story_url TEXT UNIQUE NOT NULL,
+			points INTEGER,
+			published_at DATETIME,
+			raw_content TEXT,
+			recap TEXT,
+			full_content_tui TEXT
+		);
+		INSERT INTO stories (title, url, story_url, full_content_tui)
+		VALUES ('old', 'https://example.com/old', 'https://example.com/old', 'existing content');
+	`); err != nil {
+		t.Fatalf("create old schema: %v", err)
+	}
+
+	if err := Migrate(conn); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	// Running it again must be a no-op.
+	if err := Migrate(conn); err != nil {
+		t.Fatalf("second migrate: %v", err)
+	}
+
+	var status string
+	if err := conn.QueryRow(`SELECT content_status FROM stories WHERE story_url = 'https://example.com/old'`).Scan(&status); err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	if status != "ready" {
+		t.Errorf("existing content status = %q, want ready", status)
+	}
+
+	var errorValue sql.NullString
+	if err := conn.QueryRow(`SELECT content_error FROM stories WHERE story_url = 'https://example.com/old'`).Scan(&errorValue); err != nil {
+		t.Fatalf("read error column: %v", err)
+	}
+
+	if _, err := conn.Exec(`
+		INSERT INTO stories (title, url, story_url) VALUES ('new', 'https://example.com/new', 'https://example.com/new')
+	`); err != nil {
+		t.Fatalf("insert new story: %v", err)
+	}
+	if err := conn.QueryRow(`SELECT content_status FROM stories WHERE story_url = 'https://example.com/new'`).Scan(&status); err != nil {
+		t.Fatalf("read new status: %v", err)
+	}
+	if status != "pending" {
+		t.Errorf("new story status = %q, want pending", status)
+	}
+}

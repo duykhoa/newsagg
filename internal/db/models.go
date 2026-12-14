@@ -39,4 +39,6 @@ type Story struct {
 	RawContent     sql.NullString
 	Recap          sql.NullString
 	FullContentTui sql.NullString
+	ContentStatus  string
+	ContentError   sql.NullString
 }

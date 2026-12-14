@@ -55,8 +55,10 @@ func (j Job) IsRunning() bool { return j.State == "running" }
 
 // Event states reported through Worker.Events.
 const (
-	EventSuccess = "success"
-	EventFailed  = "failed"
+	EventSuccess      = "success"
+	EventFailed       = "failed"
+	EventSaved        = "saved"
+	EventStoryUpdated = "story-updated"
 )
 
 // Event describes the outcome of a completed refresh so the UI can notify the
@@ -65,6 +67,7 @@ type Event struct {
 	SourceName string
 	State      string
 	StoryCount int
+	StoryURL   string
 	Err        string
 	NextRun    time.Time
 }
@@ -256,21 +259,9 @@ func (w *Worker) executeJob(ctx context.Context, job db.GetJobsRow) {
 		return
 	}
 
-	if w.provider != nil && len(stories) > 0 {
-		summaries, serr := w.provider.GenerateSummaries(stories)
-		if serr != nil {
-			log.Printf("worker: failed to generate summaries for %s: %v", job.Name, serr)
-		} else {
-			for i := range stories {
-				if i < len(summaries) {
-					stories[i].Recap = summaries[i]
-				}
-			}
-		}
-
-		w.generateFullContent(ctx, job, stories)
-	}
-
+	// Persist stories before enrichment so they are visible in the UI right
+	// away, with a pending content status while generation is still running.
+	saved := 0
 	for _, story := range stories {
 		select {
 		case <-ctx.Done():
@@ -283,6 +274,28 @@ func (w *Worker) executeJob(ctx context.Context, job db.GetJobsRow) {
 			w.failJob(job, fmt.Errorf("save story failed: %w", err))
 			return
 		}
+		saved++
+	}
+	w.emit(Event{
+		SourceName: job.Name,
+		State:      EventSaved,
+		StoryCount: saved,
+	})
+
+	if w.provider != nil && len(stories) > 0 {
+		summaries, serr := w.provider.GenerateSummaries(stories)
+		if serr != nil {
+			log.Printf("worker: failed to generate summaries for %s: %v", job.Name, serr)
+		} else {
+			for i := range stories {
+				if i < len(summaries) {
+					stories[i].Recap = summaries[i]
+				}
+			}
+			w.persistRecaps(job, stories)
+		}
+
+		w.generateFullContent(ctx, job, stories)
 	}
 
 	now = time.Now()
@@ -316,9 +329,21 @@ func (w *Worker) executeJob(ctx context.Context, job db.GetJobsRow) {
 	})
 }
 
+// persistRecaps saves generated summaries onto already-persisted stories.
+func (w *Worker) persistRecaps(job db.GetJobsRow, stories []model.Story) {
+	for _, story := range stories {
+		if story.Recap == "" {
+			continue
+		}
+		if err := w.db.SaveStory(story, job.SourceID); err != nil {
+			log.Printf("worker: failed to save recap for %q: %v", story.StoryURL, err)
+		}
+	}
+}
+
 // generateFullContent fetches raw article content for stories that do not have
 // TUI content yet and cleans it up in batches. It is best-effort: failures are
-// logged and the stories are still saved with their recap.
+// recorded on the story so the detail view can report them.
 func (w *Worker) generateFullContent(ctx context.Context, job db.GetJobsRow, stories []model.Story) {
 	existing, err := w.db.GetStoryURLsWithFullContent(job.SourceID)
 	if err != nil {
@@ -330,7 +355,7 @@ func (w *Worker) generateFullContent(ctx context.Context, job db.GetJobsRow, sto
 		if _, ok := existing[stories[i].StoryURL]; ok {
 			continue
 		}
-		if stories[i].URL == "" {
+		if stories[i].StoryURL == "" {
 			continue
 		}
 
@@ -340,13 +365,27 @@ func (w *Worker) generateFullContent(ctx context.Context, job db.GetJobsRow, sto
 		default:
 		}
 
+		if stories[i].URL == "" {
+			w.failStoryContent(job, stories[i].StoryURL, "no article URL available")
+			continue
+		}
+
+		if err := w.db.MarkStoryGenerating(stories[i].StoryURL); err != nil {
+			log.Printf("worker: failed to mark %q generating: %v", stories[i].StoryURL, err)
+		}
+		w.emitStoryUpdated(job, stories[i].StoryURL)
+
 		raw, ferr := w.fetchContent(stories[i].URL)
 		if ferr != nil {
 			log.Printf("worker: failed to fetch raw content for %q: %v", stories[i].URL, ferr)
+			w.failStoryContent(job, stories[i].StoryURL, fmt.Sprintf("fetch content: %v", ferr))
 			continue
 		}
 
 		stories[i].RawContent = truncateContent(raw, w.cfg.FullContentMaxChars)
+		if err := w.db.SaveStory(stories[i], job.SourceID); err != nil {
+			log.Printf("worker: failed to save raw content for %q: %v", stories[i].StoryURL, err)
+		}
 		pending = append(pending, stories[i])
 	}
 
@@ -354,12 +393,17 @@ func (w *Worker) generateFullContent(ctx context.Context, job db.GetJobsRow, sto
 		return
 	}
 
-	if err := recap.GenerateFullContents(w.provider, pending, w.cfg.FullContentBatchSize); err != nil {
-		log.Printf("worker: failed to generate full content for %s: %v", job.Name, err)
+	genErr := recap.GenerateFullContents(w.provider, pending, w.cfg.FullContentBatchSize)
+	if genErr != nil {
+		log.Printf("worker: failed to generate full content for %s: %v", job.Name, genErr)
+	}
+	failure := "full content generation failed"
+	if genErr != nil {
+		failure = genErr.Error()
 	}
 
 	// pending holds copies, so copy generated content back onto the stories
-	// that will be persisted.
+	// that were persisted above.
 	byStoryURL := make(map[string]int, len(stories))
 	for i := range stories {
 		byStoryURL[stories[i].StoryURL] = i
@@ -368,15 +412,42 @@ func (w *Worker) generateFullContent(ctx context.Context, job db.GetJobsRow, sto
 	generated := 0
 	for _, story := range pending {
 		if story.FullContentTui == "" {
+			w.failStoryContent(job, story.StoryURL, failure)
+			continue
+		}
+		if err := w.db.SetStoryContentReady(story.StoryURL, story.FullContentTui); err != nil {
+			log.Printf("worker: failed to save full content for %q: %v", story.StoryURL, err)
+			w.failStoryContent(job, story.StoryURL, err.Error())
 			continue
 		}
 		if idx, ok := byStoryURL[story.StoryURL]; ok {
 			stories[idx].FullContentTui = story.FullContentTui
-			generated++
 		}
+		w.emitStoryUpdated(job, story.StoryURL)
+		generated++
 	}
 
 	log.Printf("worker: generated full content for %d/%d stories from %s", generated, len(stories), job.Name)
+}
+
+// failStoryContent records a content-generation failure for a story.
+func (w *Worker) failStoryContent(job db.GetJobsRow, storyURL, reason string) {
+	if storyURL == "" {
+		return
+	}
+	if err := w.db.SetStoryContentFailed(storyURL, reason); err != nil {
+		log.Printf("worker: failed to record content failure for %q: %v", storyURL, err)
+	}
+	w.emitStoryUpdated(job, storyURL)
+}
+
+// emitStoryUpdated lets the UI refresh an open detail view for the story.
+func (w *Worker) emitStoryUpdated(job db.GetJobsRow, storyURL string) {
+	w.emit(Event{
+		SourceName: job.Name,
+		State:      EventStoryUpdated,
+		StoryURL:   storyURL,
+	})
 }
 
 // truncateContent bounds the amount of article content sent to the LLM. The

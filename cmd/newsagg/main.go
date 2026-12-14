@@ -55,6 +55,10 @@ func main() {
 		log.Fatalf("Failed to apply database schema: %v", err)
 	}
 
+	if err := db.Migrate(conn); err != nil {
+		log.Fatalf("Failed to migrate database: %v", err)
+	}
+
 	dbInstance := db.NewDB(conn)
 	srv := server.NewServer(dbInstance)
 

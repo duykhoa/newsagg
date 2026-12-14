@@ -40,9 +40,31 @@ func (db *DB) SaveStory(story model.Story, sourceID int64) error {
 		Url:            story.URL,
 		StoryUrl:       story.StoryURL,
 		Points:         sql.NullInt64{Int64: int64(story.Points), Valid: true},
+		PublishedAt:    sql.NullTime{Time: story.PublishedAt, Valid: !story.PublishedAt.IsZero()},
 		RawContent:     sql.NullString{String: story.RawContent, Valid: story.RawContent != ""},
 		Recap:          sql.NullString{String: story.Recap, Valid: story.Recap != ""},
 		FullContentTui: sql.NullString{String: story.FullContentTui, Valid: story.FullContentTui != ""},
+	})
+}
+
+// MarkStoryGenerating records that full content is currently being generated.
+func (db *DB) MarkStoryGenerating(storyURL string) error {
+	return db.Queries.MarkStoryGenerating(context.Background(), storyURL)
+}
+
+// SetStoryContentReady stores generated full content and marks it ready.
+func (db *DB) SetStoryContentReady(storyURL, content string) error {
+	return db.Queries.SetStoryContentReady(context.Background(), SetStoryContentReadyParams{
+		FullContentTui: sql.NullString{String: content, Valid: content != ""},
+		StoryUrl:       storyURL,
+	})
+}
+
+// SetStoryContentFailed marks full content generation as failed and records why.
+func (db *DB) SetStoryContentFailed(storyURL, reason string) error {
+	return db.Queries.SetStoryContentFailed(context.Background(), SetStoryContentFailedParams{
+		ContentError: sql.NullString{String: reason, Valid: reason != ""},
+		StoryUrl:     storyURL,
 	})
 }
 

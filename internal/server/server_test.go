@@ -35,6 +35,8 @@ func setupTestDB(t *testing.T) *db.DB {
 			raw_content TEXT,
 			recap TEXT,
 			full_content_tui TEXT,
+			content_status TEXT NOT NULL DEFAULT 'pending',
+			content_error TEXT,
 			FOREIGN KEY(source_id) REFERENCES sources(id)
 		);
 	`)

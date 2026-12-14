@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"news-terminal/internal/model"
+	"time"
 )
 
 type HNItem struct {
@@ -12,6 +13,7 @@ type HNItem struct {
 	URL   string `json:"url"`
 	Score int    `json:"score"`
 	ID    int    `json:"id"`
+	Time  int64  `json:"time"`
 }
 
 func FetchHackerNews(limit int) ([]model.Story, error) {
@@ -41,12 +43,17 @@ func FetchHackerNews(limit int) ([]model.Story, error) {
 			if targetURL == "" {
 				targetURL = storyURL
 			}
+			var publishedAt time.Time
+			if item.Time > 0 {
+				publishedAt = time.Unix(item.Time, 0)
+			}
 			stories = append(stories, model.Story{
-				Title:    item.Title,
-				URL:      targetURL,
-				StoryURL: storyURL,
-				Source:   "Hacker News",
-				Points:   item.Score,
+				Title:       item.Title,
+				URL:         targetURL,
+				StoryURL:    storyURL,
+				Source:      "Hacker News",
+				Points:      item.Score,
+				PublishedAt: publishedAt,
 			})
 		}
 		resp.Body.Close()

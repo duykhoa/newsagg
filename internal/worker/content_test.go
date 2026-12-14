@@ -137,6 +137,75 @@ func TestGenerateFullContentSkipsExistingStories(t *testing.T) {
 	}
 }
 
+func TestGenerateFullContentRecordsStatuses(t *testing.T) {
+	database := newWorkerTestDB(t)
+	ctx := context.Background()
+
+	sourceID, err := database.UpsertSource("Hacker News", 14400)
+	if err != nil {
+		t.Fatalf("upsert source: %v", err)
+	}
+
+	stories := []model.Story{
+		{
+			Title:    "new",
+			URL:      "https://example.com/new",
+			StoryURL: "https://news.ycombinator.com/item?id=1",
+		},
+		{
+			Title:    "broken",
+			URL:      "https://example.com/broken",
+			StoryURL: "https://news.ycombinator.com/item?id=2",
+		},
+		{
+			Title:    "no-url",
+			StoryURL: "https://news.ycombinator.com/item?id=3",
+		},
+	}
+	for _, story := range stories {
+		if err := database.SaveStory(story, sourceID); err != nil {
+			t.Fatalf("save story: %v", err)
+		}
+	}
+
+	provider := &fakeContentProvider{}
+	w := &Worker{
+		db:       database,
+		cfg:      &config.Config{FullContentBatchSize: 3, FullContentMaxChars: 100},
+		provider: provider,
+		fetchContent: func(url string) (string, error) {
+			if url == "https://example.com/broken" {
+				return "", errors.New("network error")
+			}
+			return "<html>" + url + "</html>", nil
+		},
+	}
+
+	w.generateFullContent(ctx, db.GetJobsRow{SourceID: sourceID, Name: "Hacker News"}, stories)
+
+	rows, err := database.GetStoriesBySource(ctx, db.GetStoriesBySourceParams{
+		SourceID: sql.NullInt64{Int64: sourceID, Valid: true},
+		Limit:    10,
+	})
+	if err != nil {
+		t.Fatalf("get stories: %v", err)
+	}
+	byURL := make(map[string]db.GetStoriesBySourceRow, len(rows))
+	for _, row := range rows {
+		byURL[row.StoryUrl] = row
+	}
+
+	if got := byURL[stories[0].StoryURL]; got.ContentStatus != "ready" || got.FullContentTui.String == "" {
+		t.Errorf("new story = status %q content %q, want ready with content", got.ContentStatus, got.FullContentTui.String)
+	}
+	if got := byURL[stories[1].StoryURL]; got.ContentStatus != "failed" || !got.ContentError.Valid {
+		t.Errorf("broken story = status %q error %v, want failed with an error", got.ContentStatus, got.ContentError)
+	}
+	if got := byURL[stories[2].StoryURL]; got.ContentStatus != "failed" {
+		t.Errorf("no-url story = status %q, want failed", got.ContentStatus)
+	}
+}
+
 func TestTruncateContent(t *testing.T) {
 	if got := truncateContent("hello", 10); got != "hello" {
 		t.Errorf("short content = %q", got)

@@ -34,6 +34,7 @@ type TUI struct {
 	focusLeft        bool // Track which pane has focus
 	statusBar        *tview.TextView
 	loading          bool
+	detailCancel     context.CancelFunc
 }
 
 func NewTUI(srv *server.Server, jobs *worker.Worker) *TUI {
@@ -101,6 +102,7 @@ func (t *TUI) Run() error {
 		case tcell.KeyEsc:
 			name, _ := t.pages.GetFrontPage()
 			if name == "detail" {
+				t.stopDetailWatch()
 				t.pages.SwitchToPage("main")
 				t.app.SetFocus(t.table)
 				return nil
@@ -173,6 +175,14 @@ func (t *TUI) listenForEvents() {
 						return
 					}
 					t.setStatus(fmt.Sprintf("%s refreshed (%d stories)", ev.SourceName, ev.StoryCount))
+				case worker.EventSaved:
+					if ev.SourceName == t.selectedSourceName() {
+						t.loadStories()
+						return
+					}
+					t.setStatus(fmt.Sprintf("%s refreshed (%d stories)", ev.SourceName, ev.StoryCount))
+				case worker.EventStoryUpdated:
+					t.refreshDetailIfOpen(ev.StoryURL)
 				case worker.EventFailed:
 					t.setStatus(fmt.Sprintf("%s refresh failed: %s", ev.SourceName, ev.Err))
 				}
@@ -434,30 +444,138 @@ func (t *TUI) loadDetail() {
 				t.setStatus(fmt.Sprintf("Error loading detail: %v", err))
 				return
 			}
-			t.detailRow = detail
-			var sb strings.Builder
-			sb.WriteString(fmt.Sprintf("[yellow]Title:[white] %s\n", detail.Title))
-			if detail.Url != "" {
-				sb.WriteString(fmt.Sprintf("[yellow]Post URL:[white] %s\n", detail.Url))
-			}
-			if detail.StoryUrl != "" {
-				sb.WriteString(fmt.Sprintf("[yellow]Story URL:[white] %s\n", detail.StoryUrl))
-			}
-			if detail.Points.Valid {
-				sb.WriteString(fmt.Sprintf("[yellow]Points:[white] %d\n", detail.Points.Int64))
-			}
-			if detail.PublishedAt.Valid {
-				sb.WriteString(fmt.Sprintf("[yellow]Published:[white] %s\n", detail.PublishedAt.Time.Format("2006-01-02 15:04")))
-			}
-			sb.WriteString("\n[yellow]Recap:[white]\n" + detail.Recap.String + "\n\n")
-			sb.WriteString("[yellow]Full Content:[white]\n" + detail.FullContentTui.String + "\n")
-
-			t.detailView.SetText(sb.String())
+			t.showDetail(detail)
 			t.pages.SwitchToPage("detail")
 			t.app.SetFocus(t.detailView)
 			t.setStatus("Detail view - Esc to go back, o to open URL")
 		})
 	}()
+}
+
+// showDetail renders a story in the detail view and starts polling while its
+// full content is still being generated.
+func (t *TUI) showDetail(detail db.Story) {
+	t.stopDetailWatch()
+	t.detailRow = detail
+	t.detailView.SetText(t.renderDetail(detail))
+	if detail.ContentStatus != "ready" && detail.ContentStatus != "failed" {
+		t.watchDetail(detail.ID)
+	}
+}
+
+// watchDetail refreshes the open detail view until content generation finishes.
+func (t *TUI) watchDetail(storyID int64) {
+	ctx, cancel := context.WithTimeout(t.ctx, 10*time.Minute)
+	t.detailCancel = cancel
+
+	go func() {
+		ticker := time.NewTicker(1500 * time.Millisecond)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				reqCtx, reqCancel := context.WithTimeout(ctx, 5*time.Second)
+				detail, err := t.server.GetStoryDetail(reqCtx, storyID)
+				reqCancel()
+				if err != nil {
+					continue
+				}
+
+				terminal := detail.ContentStatus == "ready" || detail.ContentStatus == "failed"
+				t.app.QueueUpdateDraw(func() {
+					if t.detailRow.ID != storyID {
+						return
+					}
+					if name, _ := t.pages.GetFrontPage(); name != "detail" {
+						return
+					}
+					t.detailRow = detail
+					t.detailView.SetText(t.renderDetail(detail))
+				})
+				if terminal {
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (t *TUI) stopDetailWatch() {
+	if t.detailCancel != nil {
+		t.detailCancel()
+		t.detailCancel = nil
+	}
+}
+
+// refreshDetailIfOpen reloads the detail view when the updated story is open.
+func (t *TUI) refreshDetailIfOpen(storyURL string) {
+	if name, _ := t.pages.GetFrontPage(); name != "detail" {
+		return
+	}
+	if t.detailRow.StoryUrl != storyURL {
+		return
+	}
+
+	storyID := t.detailRow.ID
+	go func() {
+		ctx, cancel := context.WithTimeout(t.ctx, 5*time.Second)
+		defer cancel()
+		detail, err := t.server.GetStoryDetail(ctx, storyID)
+		if err != nil {
+			return
+		}
+		t.app.QueueUpdateDraw(func() {
+			if t.detailRow.ID != storyID {
+				return
+			}
+			t.detailRow = detail
+			t.detailView.SetText(t.renderDetail(detail))
+		})
+	}()
+}
+
+func (t *TUI) renderDetail(detail db.Story) string {
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("[yellow]Title:[white] %s\n", detail.Title))
+	if detail.Url != "" {
+		sb.WriteString(fmt.Sprintf("[yellow]Post URL:[white] %s\n", detail.Url))
+	}
+	if detail.StoryUrl != "" {
+		sb.WriteString(fmt.Sprintf("[yellow]Story URL:[white] %s\n", detail.StoryUrl))
+	}
+	if detail.Points.Valid {
+		sb.WriteString(fmt.Sprintf("[yellow]Points:[white] %d\n", detail.Points.Int64))
+	}
+	if detail.PublishedAt.Valid {
+		sb.WriteString(fmt.Sprintf("[yellow]Published:[white] %s\n", detail.PublishedAt.Time.Format("2006-01-02 15:04")))
+	}
+
+	sb.WriteString("\n[yellow]Recap:[white]\n")
+	if strings.TrimSpace(detail.Recap.String) == "" {
+		sb.WriteString("[gray]Recap not generated yet[white]\n")
+	} else {
+		sb.WriteString(detail.Recap.String + "\n")
+	}
+
+	sb.WriteString("\n[yellow]Full Content:[white]\n")
+	switch {
+	case detail.ContentStatus == "failed":
+		sb.WriteString("[red]Failed to generate content[white]\n")
+		if detail.ContentError.Valid && detail.ContentError.String != "" {
+			sb.WriteString("[gray]" + tview.Escape(detail.ContentError.String) + "[white]\n")
+		}
+	case detail.ContentStatus == "generating":
+		sb.WriteString("[yellow]Generating content...[white]\n")
+	case detail.ContentStatus == "ready" || detail.FullContentTui.String != "":
+		sb.WriteString(detail.FullContentTui.String + "\n")
+	default:
+		sb.WriteString("[gray]Content not generated yet[white]\n")
+	}
+
+	return sb.String()
 }
 
 func (t *TUI) setLoading(loading bool) {
