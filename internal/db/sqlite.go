@@ -40,9 +40,26 @@ func (db *DB) SaveStory(story model.Story, sourceID int64) error {
 		Url:            story.URL,
 		StoryUrl:       story.StoryURL,
 		Points:         sql.NullInt64{Int64: int64(story.Points), Valid: true},
+		RawContent:     sql.NullString{String: story.RawContent, Valid: story.RawContent != ""},
 		Recap:          sql.NullString{String: story.Recap, Valid: story.Recap != ""},
 		FullContentTui: sql.NullString{String: story.FullContentTui, Valid: story.FullContentTui != ""},
 	})
+}
+
+// GetStoryURLsWithFullContent returns the story URLs for a source that already
+// have generated TUI content, so repeated refreshes can skip them.
+func (db *DB) GetStoryURLsWithFullContent(sourceID int64) (map[string]struct{}, error) {
+	ctx := context.Background()
+	urls, err := db.Queries.GetStoryURLsWithFullContent(ctx, sql.NullInt64{Int64: sourceID, Valid: true})
+	if err != nil {
+		return nil, err
+	}
+
+	result := make(map[string]struct{}, len(urls))
+	for _, u := range urls {
+		result[u] = struct{}{}
+	}
+	return result, nil
 }
 
 func (db *DB) UpdateSourceRefreshTime(sourceID int64, t time.Time) error {

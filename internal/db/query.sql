@@ -9,9 +9,16 @@ SELECT id FROM sources WHERE name = ?;
 UPDATE sources SET last_refreshed_at = ? WHERE id = ?;
 
 -- name: SaveStory :exec
-INSERT INTO stories (source_id, title, url, story_url, points, recap, full_content_tui)
-VALUES (?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT (story_url) DO UPDATE SET points = excluded.points, recap = COALESCE(excluded.recap, stories.recap);
+INSERT INTO stories (source_id, title, url, story_url, points, raw_content, recap, full_content_tui)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (story_url) DO UPDATE SET
+	points = excluded.points,
+	raw_content = COALESCE(excluded.raw_content, stories.raw_content),
+	recap = COALESCE(excluded.recap, stories.recap),
+	full_content_tui = COALESCE(excluded.full_content_tui, stories.full_content_tui);
+
+-- name: GetStoryURLsWithFullContent :many
+SELECT story_url FROM stories WHERE source_id = ? AND full_content_tui IS NOT NULL AND full_content_tui != '';
 
 -- name: GetStoriesBySource :many
 SELECT id, title, url, story_url, points, published_at, recap, full_content_tui FROM stories WHERE source_id = ? ORDER BY id DESC LIMIT ? OFFSET ?;

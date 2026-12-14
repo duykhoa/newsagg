@@ -1,0 +1,81 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"testing"
+
+	"news-terminal/internal/model"
+)
+
+func TestSaveStoryPreservesGeneratedContentOnUpsert(t *testing.T) {
+	database := newTestDB(t)
+	ctx := context.Background()
+
+	sourceID, err := database.UpsertSource("Hacker News", 14400)
+	if err != nil {
+		t.Fatalf("upsert source: %v", err)
+	}
+
+	story := model.Story{
+		Title:          "A story",
+		URL:            "https://example.com/article",
+		StoryURL:       "https://news.ycombinator.com/item?id=1",
+		Points:         10,
+		RawContent:     "<html>raw</html>",
+		Recap:          "short recap",
+		FullContentTui: "# cleaned article",
+	}
+	if err := database.SaveStory(story, sourceID); err != nil {
+		t.Fatalf("save story: %v", err)
+	}
+
+	// A later refresh only updates points and has no generated content; the
+	// existing raw/recap/full content must be preserved.
+	story.Points = 42
+	story.RawContent = ""
+	story.Recap = ""
+	story.FullContentTui = ""
+	if err := database.SaveStory(story, sourceID); err != nil {
+		t.Fatalf("upsert story: %v", err)
+	}
+
+	rows, err := database.GetStoriesBySource(ctx, GetStoriesBySourceParams{
+		SourceID: sql.NullInt64{Int64: sourceID, Valid: true},
+		Limit:    10,
+		Offset:   0,
+	})
+	if err != nil {
+		t.Fatalf("get stories: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("expected 1 story, got %d", len(rows))
+	}
+
+	row := rows[0]
+	if !row.Points.Valid || row.Points.Int64 != 42 {
+		t.Errorf("points = %#v, want 42", row.Points)
+	}
+	if row.Recap.String != "short recap" {
+		t.Errorf("recap = %q, want %q", row.Recap.String, "short recap")
+	}
+	if row.FullContentTui.String != "# cleaned article" {
+		t.Errorf("full content = %q, want %q", row.FullContentTui.String, "# cleaned article")
+	}
+
+	detail, err := database.GetStoryDetail(ctx, row.ID)
+	if err != nil {
+		t.Fatalf("get story detail: %v", err)
+	}
+	if detail.RawContent.String != "<html>raw</html>" {
+		t.Errorf("raw content = %q, want %q", detail.RawContent.String, "<html>raw</html>")
+	}
+
+	urls, err := database.GetStoryURLsWithFullContent(sourceID)
+	if err != nil {
+		t.Fatalf("get story URLs with full content: %v", err)
+	}
+	if _, ok := urls[story.StoryURL]; !ok {
+		t.Errorf("expected %q in full-content URL set", story.StoryURL)
+	}
+}

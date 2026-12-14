@@ -71,9 +71,10 @@ type Event struct {
 
 // Worker runs scheduled refreshes for all sources and persists their state.
 type Worker struct {
-	db       *db.DB
-	cfg      *config.Config
-	provider recap.Provider
+	db           *db.DB
+	cfg          *config.Config
+	provider     recap.Provider
+	fetchContent func(url string) (string, error)
 
 	stopCh   chan struct{}
 	wakeCh   chan struct{}
@@ -97,13 +98,14 @@ func NewWorker(database *db.DB, cfg *config.Config) (*Worker, error) {
 	}
 
 	return &Worker{
-		db:       database,
-		cfg:      cfg,
-		provider: provider,
-		stopCh:   make(chan struct{}),
-		wakeCh:   make(chan struct{}, 1),
-		running:  make(map[int64]bool),
-		events:   make(chan Event, 32),
+		db:           database,
+		cfg:          cfg,
+		provider:     provider,
+		fetchContent: scraper.FetchRawContent,
+		stopCh:       make(chan struct{}),
+		wakeCh:       make(chan struct{}, 1),
+		running:      make(map[int64]bool),
+		events:       make(chan Event, 32),
 	}, nil
 }
 
@@ -265,6 +267,8 @@ func (w *Worker) executeJob(ctx context.Context, job db.GetJobsRow) {
 				}
 			}
 		}
+
+		w.generateFullContent(ctx, job, stories)
 	}
 
 	for _, story := range stories {
@@ -310,6 +314,83 @@ func (w *Worker) executeJob(ctx context.Context, job db.GetJobsRow) {
 		StoryCount: len(stories),
 		NextRun:    next,
 	})
+}
+
+// generateFullContent fetches raw article content for stories that do not have
+// TUI content yet and cleans it up in batches. It is best-effort: failures are
+// logged and the stories are still saved with their recap.
+func (w *Worker) generateFullContent(ctx context.Context, job db.GetJobsRow, stories []model.Story) {
+	existing, err := w.db.GetStoryURLsWithFullContent(job.SourceID)
+	if err != nil {
+		log.Printf("worker: failed to load existing full content for %s: %v", job.Name, err)
+	}
+
+	var pending []model.Story
+	for i := range stories {
+		if _, ok := existing[stories[i].StoryURL]; ok {
+			continue
+		}
+		if stories[i].URL == "" {
+			continue
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+
+		raw, ferr := w.fetchContent(stories[i].URL)
+		if ferr != nil {
+			log.Printf("worker: failed to fetch raw content for %q: %v", stories[i].URL, ferr)
+			continue
+		}
+
+		stories[i].RawContent = truncateContent(raw, w.cfg.FullContentMaxChars)
+		pending = append(pending, stories[i])
+	}
+
+	if len(pending) == 0 {
+		return
+	}
+
+	if err := recap.GenerateFullContents(w.provider, pending, w.cfg.FullContentBatchSize); err != nil {
+		log.Printf("worker: failed to generate full content for %s: %v", job.Name, err)
+	}
+
+	// pending holds copies, so copy generated content back onto the stories
+	// that will be persisted.
+	byStoryURL := make(map[string]int, len(stories))
+	for i := range stories {
+		byStoryURL[stories[i].StoryURL] = i
+	}
+
+	generated := 0
+	for _, story := range pending {
+		if story.FullContentTui == "" {
+			continue
+		}
+		if idx, ok := byStoryURL[story.StoryURL]; ok {
+			stories[idx].FullContentTui = story.FullContentTui
+			generated++
+		}
+	}
+
+	log.Printf("worker: generated full content for %d/%d stories from %s", generated, len(stories), job.Name)
+}
+
+// truncateContent bounds the amount of article content sent to the LLM. The
+// limit is measured in characters, not bytes, so the result stays valid UTF-8.
+func truncateContent(content string, maxChars int) string {
+	if maxChars <= 0 || len(content) <= maxChars {
+		return content
+	}
+
+	runes := []rune(content)
+	if len(runes) <= maxChars {
+		return content
+	}
+	return string(runes[:maxChars])
 }
 
 func (w *Worker) failJob(job db.GetJobsRow, cause error) {

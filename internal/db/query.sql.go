@@ -202,6 +202,33 @@ func (q *Queries) GetStoryDetail(ctx context.Context, id int64) (Story, error) {
 	return i, err
 }
 
+const getStoryURLsWithFullContent = `-- name: GetStoryURLsWithFullContent :many
+SELECT story_url FROM stories WHERE source_id = ? AND full_content_tui IS NOT NULL AND full_content_tui != ''
+`
+
+func (q *Queries) GetStoryURLsWithFullContent(ctx context.Context, sourceID sql.NullInt64) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, getStoryURLsWithFullContent, sourceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var story_url string
+		if err := rows.Scan(&story_url); err != nil {
+			return nil, err
+		}
+		items = append(items, story_url)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const markJobFailed = `-- name: MarkJobFailed :exec
 UPDATE jobs SET state = 'failed', last_error = ?, retry_count = ?, next_run_at = ?, updated_at = ?
 WHERE source_id = ?
@@ -281,9 +308,13 @@ func (q *Queries) ResetInterruptedJobs(ctx context.Context, arg ResetInterrupted
 }
 
 const saveStory = `-- name: SaveStory :exec
-INSERT INTO stories (source_id, title, url, story_url, points, recap, full_content_tui)
-VALUES (?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT (story_url) DO UPDATE SET points = excluded.points, recap = COALESCE(excluded.recap, stories.recap)
+INSERT INTO stories (source_id, title, url, story_url, points, raw_content, recap, full_content_tui)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (story_url) DO UPDATE SET
+	points = excluded.points,
+	raw_content = COALESCE(excluded.raw_content, stories.raw_content),
+	recap = COALESCE(excluded.recap, stories.recap),
+	full_content_tui = COALESCE(excluded.full_content_tui, stories.full_content_tui)
 `
 
 type SaveStoryParams struct {
@@ -292,6 +323,7 @@ type SaveStoryParams struct {
 	Url            string
 	StoryUrl       string
 	Points         sql.NullInt64
+	RawContent     sql.NullString
 	Recap          sql.NullString
 	FullContentTui sql.NullString
 }
@@ -303,6 +335,7 @@ func (q *Queries) SaveStory(ctx context.Context, arg SaveStoryParams) error {
 		arg.Url,
 		arg.StoryUrl,
 		arg.Points,
+		arg.RawContent,
 		arg.Recap,
 		arg.FullContentTui,
 	)

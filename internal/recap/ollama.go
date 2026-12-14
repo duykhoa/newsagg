@@ -54,49 +54,41 @@ func (p *OllamaProvider) GenerateSummaries(stories []model.Story) ([]string, err
 		return nil, err
 	}
 
-	text := strings.TrimSpace(ollamaResp.Response)
-	if idx := strings.Index(text, "["); idx != -1 {
-		if idxEnd := strings.LastIndex(text, "]"); idxEnd != -1 && idxEnd > idx {
-			text = text[idx : idxEnd+1]
-		}
-	}
-
-	var summaries []string
-	if err := json.Unmarshal([]byte(text), &summaries); err != nil {
-		return nil, fmt.Errorf("failed to parse JSON response: %v, text: %s", err, text)
-	}
-
-	if len(summaries) != len(stories) {
-		return nil, fmt.Errorf("expected %d summaries, got %d", len(stories), len(summaries))
-	}
-
-	return summaries, nil
+	return parseStringArray(ollamaResp.Response, len(stories))
 }
 
-func (p *OllamaProvider) GenerateFullContentTUI(title, url, rawContent string) (string, error) {
-	prompt := fmt.Sprintf("Clean up the following article content, stripping out ads, navigation menus, and boilerplate. Format it into a clean, TUI-friendly Markdown layout suitable for terminal viewing.\n\nTitle: %s\nURL: %s\n\nRaw Content:\n%s", title, url, rawContent)
+func (p *OllamaProvider) GenerateFullContentsTUI(stories []model.Story) ([]string, error) {
+	if len(stories) == 0 {
+		return nil, nil
+	}
+
+	var sb strings.Builder
+	sb.WriteString("Clean up each of the following news articles, stripping out ads, navigation menus, and boilerplate. Format each one into a clean, TUI-friendly Markdown layout suitable for terminal viewing. Return ONLY a valid JSON array of strings, where each string is the cleaned content corresponding in order to the articles below.\n\n")
+	for i, s := range stories {
+		sb.WriteString(fmt.Sprintf("[%d] Title: %s\nURL: %s\nRaw Content:\n%s\n\n", i+1, s.Title, s.URL, s.RawContent))
+	}
 
 	reqBody := OllamaRequest{
 		Model:  p.Model,
-		Prompt: prompt,
+		Prompt: sb.String(),
 		Stream: false,
 	}
 
 	bodyBytes, err := json.Marshal(reqBody)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
 	resp, err := http.Post(p.Endpoint+"/api/generate", "application/json", bytes.NewBuffer(bodyBytes))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer resp.Body.Close()
 
 	var ollamaResp OllamaResponse
 	if err := json.NewDecoder(resp.Body).Decode(&ollamaResp); err != nil {
-		return "", err
+		return nil, err
 	}
 
-	return strings.TrimSpace(ollamaResp.Response), nil
+	return parseStringArray(ollamaResp.Response, len(stories))
 }

@@ -7,5 +7,6 @@ type Story struct {
 	Source         string
 	Recap          string
 	Points         int
+	RawContent     string
 	FullContentTui string
 }

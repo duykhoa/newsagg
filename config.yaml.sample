@@ -9,6 +9,11 @@ log_file: "newsagg.log"
 llm_provider: "gemini"
 batch_size: 25
 
+# Full article cleanup is much larger than summaries, so it uses a smaller
+# batch and truncates each article before sending it to the LLM.
+full_content_batch_size: 3
+full_content_max_chars: 20000
+
 # Ollama settings
 ollama_endpoint: "http://localhost:11434"
 ollama_model: "qwen3.5:4b"
