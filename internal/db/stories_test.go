@@ -13,7 +13,7 @@ func TestSaveStoryPreservesGeneratedContentOnUpsert(t *testing.T) {
 	database := newTestDB(t)
 	ctx := context.Background()
 
-	sourceID, err := database.UpsertSource("Hacker News", 14400)
+	sourceID, err := database.UpsertSource("Hacker News", "tech news", 14400)
 	if err != nil {
 		t.Fatalf("upsert source: %v", err)
 	}
@@ -85,7 +85,7 @@ func TestSaveStoryPersistsAndBackfillsPublishedAt(t *testing.T) {
 	database := newTestDB(t)
 	ctx := context.Background()
 
-	sourceID, err := database.UpsertSource("Hacker News", 14400)
+	sourceID, err := database.UpsertSource("Hacker News", "tech news", 14400)
 	if err != nil {
 		t.Fatalf("upsert source: %v", err)
 	}

@@ -20,10 +20,11 @@ func NewDB(conn *sql.DB) *DB {
 	}
 }
 
-func (db *DB) UpsertSource(name string, refreshInterval int) (int64, error) {
+func (db *DB) UpsertSource(name, category string, refreshInterval int) (int64, error) {
 	ctx := context.Background()
 	err := db.Queries.UpsertSource(ctx, UpsertSourceParams{
 		Name:            name,
+		Category:        category,
 		RefreshInterval: sql.NullInt64{Int64: int64(refreshInterval), Valid: true},
 	})
 	if err != nil {

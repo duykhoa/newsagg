@@ -1,6 +1,7 @@
 CREATE TABLE IF NOT EXISTS sources (
 	id INTEGER PRIMARY KEY,
 	name TEXT NOT NULL UNIQUE,
+	category TEXT NOT NULL DEFAULT 'tech news',
 	last_refreshed_at DATETIME,
 	refresh_interval INTEGER
 );

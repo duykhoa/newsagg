@@ -35,6 +35,7 @@ func TestMigrateAddsContentStatusColumns(t *testing.T) {
 		);
 		INSERT INTO stories (title, url, story_url, full_content_tui)
 		VALUES ('old', 'https://example.com/old', 'https://example.com/old', 'existing content');
+		INSERT INTO sources (name, refresh_interval) VALUES ('Hacker News', 14400);
 	`); err != nil {
 		t.Fatalf("create old schema: %v", err)
 	}
@@ -70,5 +71,13 @@ func TestMigrateAddsContentStatusColumns(t *testing.T) {
 	}
 	if status != "pending" {
 		t.Errorf("new story status = %q, want pending", status)
+	}
+
+	var category string
+	if err := conn.QueryRow(`SELECT category FROM sources WHERE name = 'Hacker News'`).Scan(&category); err != nil {
+		t.Fatalf("read source category: %v", err)
+	}
+	if category != "tech news" {
+		t.Errorf("existing source category = %q, want tech news", category)
 	}
 }

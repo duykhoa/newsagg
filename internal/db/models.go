@@ -24,6 +24,7 @@ type Job struct {
 type Source struct {
 	ID              int64
 	Name            string
+	Category        string
 	LastRefreshedAt sql.NullTime
 	RefreshInterval sql.NullInt64
 }

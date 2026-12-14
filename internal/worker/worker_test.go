@@ -29,3 +29,28 @@ func TestFetchFnForUnknown(t *testing.T) {
 		t.Fatal("expected nil fetcher for unknown source")
 	}
 }
+
+func TestDefaultSourceCategories(t *testing.T) {
+	want := map[string]string{
+		"Hacker News":      "tech news",
+		"Lobsters":         "tech news",
+		"TLDR":             "tech news",
+		"BleepingComputer": "security",
+	}
+
+	if len(DefaultSources) != len(want) {
+		t.Fatalf("sources = %d, want %d", len(DefaultSources), len(want))
+	}
+	for _, src := range DefaultSources {
+		if got := src.Category; got != want[src.Name] {
+			t.Errorf("%s category = %q, want %q", src.Name, got, want[src.Name])
+		}
+		if src.FetchFn == nil {
+			t.Errorf("%s has no fetcher", src.Name)
+		}
+	}
+
+	if contentFnFor("BleepingComputer") == nil {
+		t.Error("BleepingComputer has no content fetcher")
+	}
+}

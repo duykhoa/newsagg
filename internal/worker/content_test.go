@@ -58,7 +58,7 @@ func TestGenerateFullContentSkipsExistingStories(t *testing.T) {
 	database := newWorkerTestDB(t)
 	ctx := context.Background()
 
-	sourceID, err := database.UpsertSource("Hacker News", 14400)
+	sourceID, err := database.UpsertSource("Hacker News", "tech news", 14400)
 	if err != nil {
 		t.Fatalf("upsert source: %v", err)
 	}
@@ -107,7 +107,7 @@ func TestGenerateFullContentSkipsExistingStories(t *testing.T) {
 		},
 	}
 
-	w.generateFullContent(ctx, db.GetJobsRow{SourceID: sourceID, Name: "Hacker News"}, stories)
+	w.generateFullContent(ctx, db.GetJobsRow{SourceID: sourceID, Name: "Hacker News"}, stories, nil)
 
 	if fetched["https://example.com/existing"] != 0 {
 		t.Error("existing story should not have its raw content fetched")
@@ -141,7 +141,7 @@ func TestGenerateFullContentRecordsStatuses(t *testing.T) {
 	database := newWorkerTestDB(t)
 	ctx := context.Background()
 
-	sourceID, err := database.UpsertSource("Hacker News", 14400)
+	sourceID, err := database.UpsertSource("Hacker News", "tech news", 14400)
 	if err != nil {
 		t.Fatalf("upsert source: %v", err)
 	}
@@ -181,7 +181,7 @@ func TestGenerateFullContentRecordsStatuses(t *testing.T) {
 		},
 	}
 
-	w.generateFullContent(ctx, db.GetJobsRow{SourceID: sourceID, Name: "Hacker News"}, stories)
+	w.generateFullContent(ctx, db.GetJobsRow{SourceID: sourceID, Name: "Hacker News"}, stories, nil)
 
 	rows, err := database.GetStoriesBySource(ctx, db.GetStoriesBySourceParams{
 		SourceID: sql.NullInt64{Int64: sourceID, Valid: true},
@@ -203,6 +203,44 @@ func TestGenerateFullContentRecordsStatuses(t *testing.T) {
 	}
 	if got := byURL[stories[2].StoryURL]; got.ContentStatus != "failed" {
 		t.Errorf("no-url story = status %q, want failed", got.ContentStatus)
+	}
+}
+
+func TestGenerateFullContentUsesSourceContentFetcher(t *testing.T) {
+	database := newWorkerTestDB(t)
+	ctx := context.Background()
+
+	sourceID, err := database.UpsertSource("BleepingComputer", "security", 14400)
+	if err != nil {
+		t.Fatalf("upsert source: %v", err)
+	}
+
+	stories := []model.Story{{
+		Title:    "security story",
+		URL:      "https://example.com/security",
+		StoryURL: "https://example.com/security",
+	}}
+	if err := database.SaveStory(stories[0], sourceID); err != nil {
+		t.Fatalf("save story: %v", err)
+	}
+
+	provider := &fakeContentProvider{}
+	w := &Worker{
+		db:       database,
+		cfg:      &config.Config{FullContentBatchSize: 3, FullContentMaxChars: 100},
+		provider: provider,
+		fetchContent: func(url string) (string, error) {
+			return "default page", nil
+		},
+	}
+
+	contentFn := func(url string) (string, error) {
+		return "<div class=\"articleBody\">extracted body</div>", nil
+	}
+	w.generateFullContent(ctx, db.GetJobsRow{SourceID: sourceID, Name: "BleepingComputer"}, stories, contentFn)
+
+	if got := stories[0].RawContent; got != "<div class=\"articleBody\">extracted body</div>" {
+		t.Errorf("raw content = %q, want extracted article body", got)
 	}
 }
 

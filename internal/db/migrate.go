@@ -9,24 +9,26 @@ import (
 // cannot apply to databases created before the columns existed.
 func Migrate(conn *sql.DB) error {
 	columns := []struct {
-		name string
-		decl string
+		table string
+		name  string
+		decl  string
 	}{
-		{"content_status", "TEXT NOT NULL DEFAULT 'pending'"},
-		{"content_error", "TEXT"},
+		{"stories", "content_status", "TEXT NOT NULL DEFAULT 'pending'"},
+		{"stories", "content_error", "TEXT"},
+		{"sources", "category", "TEXT NOT NULL DEFAULT 'tech news'"},
 	}
 
 	for _, col := range columns {
-		exists, err := columnExists(conn, "stories", col.name)
+		exists, err := columnExists(conn, col.table, col.name)
 		if err != nil {
 			return err
 		}
 		if exists {
 			continue
 		}
-		stmt := fmt.Sprintf("ALTER TABLE stories ADD COLUMN %s %s", col.name, col.decl)
+		stmt := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", col.table, col.name, col.decl)
 		if _, err := conn.Exec(stmt); err != nil {
-			return fmt.Errorf("add stories.%s: %w", col.name, err)
+			return fmt.Errorf("add %s.%s: %w", col.table, col.name, err)
 		}
 	}
 

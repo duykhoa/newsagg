@@ -24,6 +24,7 @@ type TUI struct {
 	selectedSourceID int64
 	selectedRow      int
 	sources          []db.Source
+	listSourceIDs    []int64 // list row -> source ID; 0 marks a category header
 	stories          []db.GetStoriesBySourceRow
 	detailRow        db.Story
 	list             *tview.List
@@ -54,6 +55,7 @@ func (t *TUI) Run() error {
 
 	t.list = tview.NewList().
 		ShowSecondaryText(false).
+		SetUseStyleTags(true, false).
 		SetSelectedFunc(func(index int, mainText string, secondaryText string, shortcut rune) {
 			t.selectSource(index)
 		})
@@ -243,37 +245,90 @@ func (t *TUI) loadSources() {
 			}
 			t.sources = sources
 			t.list.Clear()
-			var hnIdx = -1
-			for i, s := range t.sources {
-				t.list.AddItem(s.Name, "", 0, nil)
-				if strings.EqualFold(s.Name, "Hacker News") {
-					hnIdx = i
+			t.listSourceIDs = nil
+
+			categoryOrder := make([]string, 0)
+			byCategory := make(map[string][]db.Source)
+			for _, s := range sources {
+				category := strings.TrimSpace(s.Category)
+				if category == "" {
+					category = "uncategorized"
+				}
+				if _, seen := byCategory[category]; !seen {
+					categoryOrder = append(categoryOrder, category)
+				}
+				byCategory[category] = append(byCategory[category], s)
+			}
+
+			hnRow := -1
+			for _, category := range categoryOrder {
+				t.list.AddItem("[yellow::b]"+tview.Escape(strings.ToUpper(category))+"[-:-:-]", "", 0, nil)
+				t.listSourceIDs = append(t.listSourceIDs, 0)
+				for _, s := range byCategory[category] {
+					t.list.AddItem("  "+tview.Escape(s.Name), "", 0, nil)
+					t.listSourceIDs = append(t.listSourceIDs, s.ID)
+					if strings.EqualFold(s.Name, "Hacker News") {
+						hnRow = len(t.listSourceIDs) - 1
+					}
 				}
 			}
-			if len(t.sources) > 0 {
-				targetIdx := 0
-				if hnIdx != -1 {
-					targetIdx = hnIdx
+
+			if len(sources) > 0 {
+				targetIdx := t.firstSourceRow()
+				if hnRow != -1 {
+					targetIdx = hnRow
 				}
-				t.list.SetCurrentItem(targetIdx)
-				t.selectedSourceID = t.sources[targetIdx].ID
-				t.loadStories()
+				if targetIdx >= 0 {
+					t.list.SetCurrentItem(targetIdx)
+					t.selectedSourceID = t.listSourceIDs[targetIdx]
+					t.loadStories()
+				}
 			}
 			t.setStatus(fmt.Sprintf("Loaded %d sources", len(sources)))
 		})
 	}()
 }
 
-func (t *TUI) selectSource(idx int) {
-	if idx < 0 || idx >= len(t.sources) {
+func (t *TUI) selectSource(row int) {
+	if row < 0 || row >= len(t.listSourceIDs) {
 		return
 	}
-	t.selectedSourceID = t.sources[idx].ID
+	sourceID := t.listSourceIDs[row]
+	if sourceID == 0 {
+		// Category headers are separators. Selecting one jumps to the first
+		// source below it instead of leaving the left pane in a dead state.
+		next := t.nextSourceRow(row)
+		if next < 0 {
+			return
+		}
+		t.list.SetCurrentItem(next)
+		t.selectSource(next)
+		return
+	}
+	t.selectedSourceID = sourceID
 	t.loadStories()
 	t.app.SetFocus(t.table)
 	t.focusLeft = false
 	t.list.SetBorderColor(tcell.ColorWhite)
 	t.table.SetBorderColor(tcell.ColorYellow)
+}
+
+func (t *TUI) firstSourceRow() int {
+	for row, sourceID := range t.listSourceIDs {
+		if sourceID != 0 {
+			return row
+		}
+	}
+	return -1
+}
+
+func (t *TUI) nextSourceRow(row int) int {
+	for i := row + 1; i < len(t.listSourceIDs); i++ {
+		if t.listSourceIDs[i] != 0 {
+			return i
+		}
+	}
+	return -1
 }
 
 func (t *TUI) selectedSourceName() string {

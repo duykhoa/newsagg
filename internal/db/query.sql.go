@@ -96,7 +96,7 @@ func (q *Queries) GetSourceIDByName(ctx context.Context, name string) (int64, er
 }
 
 const getSources = `-- name: GetSources :many
-SELECT id, name, last_refreshed_at, refresh_interval FROM sources
+SELECT id, name, category, last_refreshed_at, refresh_interval FROM sources ORDER BY id
 `
 
 func (q *Queries) GetSources(ctx context.Context) ([]Source, error) {
@@ -111,6 +111,7 @@ func (q *Queries) GetSources(ctx context.Context) ([]Source, error) {
 		if err := rows.Scan(
 			&i.ID,
 			&i.Name,
+			&i.Category,
 			&i.LastRefreshedAt,
 			&i.RefreshInterval,
 		); err != nil {
@@ -426,16 +427,19 @@ func (q *Queries) UpdateSourceRefreshTime(ctx context.Context, arg UpdateSourceR
 }
 
 const upsertSource = `-- name: UpsertSource :exec
-INSERT INTO sources (name, refresh_interval) VALUES (?, ?)
-ON CONFLICT (name) DO UPDATE SET refresh_interval = excluded.refresh_interval
+INSERT INTO sources (name, category, refresh_interval) VALUES (?, ?, ?)
+ON CONFLICT (name) DO UPDATE SET
+	category = excluded.category,
+	refresh_interval = excluded.refresh_interval
 `
 
 type UpsertSourceParams struct {
 	Name            string
+	Category        string
 	RefreshInterval sql.NullInt64
 }
 
 func (q *Queries) UpsertSource(ctx context.Context, arg UpsertSourceParams) error {
-	_, err := q.db.ExecContext(ctx, upsertSource, arg.Name, arg.RefreshInterval)
+	_, err := q.db.ExecContext(ctx, upsertSource, arg.Name, arg.Category, arg.RefreshInterval)
 	return err
 }

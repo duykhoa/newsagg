@@ -26,15 +26,24 @@ const (
 // SourceDef describes a news source and how to fetch it.
 type SourceDef struct {
 	Name            string
+	Category        string
 	FetchFn         func(limit int) ([]model.Story, error)
+	ContentFn       func(url string) (string, error)
 	RefreshInterval time.Duration
 }
 
 // DefaultSources are the news sources the app refreshes from.
 var DefaultSources = []SourceDef{
-	{Name: "Hacker News", FetchFn: scraper.FetchHackerNews, RefreshInterval: 4 * time.Hour},
-	{Name: "Lobsters", FetchFn: scraper.FetchLobsters, RefreshInterval: 4 * time.Hour},
-	{Name: "TLDR", FetchFn: scraper.FetchTLDR, RefreshInterval: 4 * time.Hour},
+	{Name: "Hacker News", Category: "tech news", FetchFn: scraper.FetchHackerNews, RefreshInterval: 4 * time.Hour},
+	{Name: "Lobsters", Category: "tech news", FetchFn: scraper.FetchLobsters, RefreshInterval: 4 * time.Hour},
+	{Name: "TLDR", Category: "tech news", FetchFn: scraper.FetchTLDR, RefreshInterval: 4 * time.Hour},
+	{
+		Name:            "BleepingComputer",
+		Category:        "security",
+		FetchFn:         scraper.FetchBleepingComputer,
+		ContentFn:       scraper.FetchBleepingComputerContent,
+		RefreshInterval: 4 * time.Hour,
+	},
 }
 
 // Job is an immutable snapshot of a persisted refresh job.
@@ -126,7 +135,7 @@ func (w *Worker) Start(ctx context.Context) error {
 	}
 
 	for _, src := range DefaultSources {
-		sourceID, err := w.db.UpsertSource(src.Name, int(src.RefreshInterval.Seconds()))
+		sourceID, err := w.db.UpsertSource(src.Name, src.Category, int(src.RefreshInterval.Seconds()))
 		if err != nil {
 			log.Printf("worker: failed to upsert source %s: %v", src.Name, err)
 			continue
@@ -295,7 +304,7 @@ func (w *Worker) executeJob(ctx context.Context, job db.GetJobsRow) {
 			w.persistRecaps(job, stories)
 		}
 
-		w.generateFullContent(ctx, job, stories)
+		w.generateFullContent(ctx, job, stories, contentFnFor(job.Name))
 	}
 
 	now = time.Now()
@@ -343,8 +352,13 @@ func (w *Worker) persistRecaps(job db.GetJobsRow, stories []model.Story) {
 
 // generateFullContent fetches raw article content for stories that do not have
 // TUI content yet and cleans it up in batches. It is best-effort: failures are
-// recorded on the story so the detail view can report them.
-func (w *Worker) generateFullContent(ctx context.Context, job db.GetJobsRow, stories []model.Story) {
+// recorded on the story so the detail view can report them. A nil contentFn
+// falls back to the worker's default raw content fetcher.
+func (w *Worker) generateFullContent(ctx context.Context, job db.GetJobsRow, stories []model.Story, contentFn func(url string) (string, error)) {
+	if contentFn == nil {
+		contentFn = w.fetchContent
+	}
+
 	existing, err := w.db.GetStoryURLsWithFullContent(job.SourceID)
 	if err != nil {
 		log.Printf("worker: failed to load existing full content for %s: %v", job.Name, err)
@@ -375,7 +389,7 @@ func (w *Worker) generateFullContent(ctx context.Context, job db.GetJobsRow, sto
 		}
 		w.emitStoryUpdated(job, stories[i].StoryURL)
 
-		raw, ferr := w.fetchContent(stories[i].URL)
+		raw, ferr := contentFn(stories[i].URL)
 		if ferr != nil {
 			log.Printf("worker: failed to fetch raw content for %q: %v", stories[i].URL, ferr)
 			w.failStoryContent(job, stories[i].StoryURL, fmt.Sprintf("fetch content: %v", ferr))
@@ -573,6 +587,15 @@ func fetchFnFor(name string) func(limit int) ([]model.Story, error) {
 	for _, src := range DefaultSources {
 		if src.Name == name {
 			return src.FetchFn
+		}
+	}
+	return nil
+}
+
+func contentFnFor(name string) func(url string) (string, error) {
+	for _, src := range DefaultSources {
+		if src.Name == name {
+			return src.ContentFn
 		}
 	}
 	return nil

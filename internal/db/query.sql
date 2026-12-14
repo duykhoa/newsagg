@@ -1,6 +1,8 @@
 -- name: UpsertSource :exec
-INSERT INTO sources (name, refresh_interval) VALUES (?, ?)
-ON CONFLICT (name) DO UPDATE SET refresh_interval = excluded.refresh_interval;
+INSERT INTO sources (name, category, refresh_interval) VALUES (?, ?, ?)
+ON CONFLICT (name) DO UPDATE SET
+	category = excluded.category,
+	refresh_interval = excluded.refresh_interval;
 
 -- name: GetSourceIDByName :one
 SELECT id FROM sources WHERE name = ?;
@@ -34,7 +36,7 @@ UPDATE stories SET content_status = 'failed', content_error = ? WHERE story_url 
 SELECT id, title, url, story_url, points, published_at, recap, full_content_tui, content_status, content_error FROM stories WHERE source_id = ? ORDER BY id DESC LIMIT ? OFFSET ?;
 
 -- name: GetSources :many
-SELECT id, name, last_refreshed_at, refresh_interval FROM sources;
+SELECT id, name, category, last_refreshed_at, refresh_interval FROM sources ORDER BY id;
 
 -- name: GetStoryDetail :one
 SELECT id, source_id, title, url, story_url, points, published_at, raw_content, recap, full_content_tui, content_status, content_error FROM stories WHERE id = ?;

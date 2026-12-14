@@ -21,6 +21,7 @@ func setupTestDB(t *testing.T) *db.DB {
 		CREATE TABLE sources (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			name TEXT NOT NULL UNIQUE,
+			category TEXT NOT NULL DEFAULT 'tech news',
 			last_refreshed_at DATETIME,
 			refresh_interval INTEGER
 		);
@@ -52,7 +53,7 @@ func TestServer_GetSources(t *testing.T) {
 	srv := NewServer(database)
 
 	ctx := context.Background()
-	_, err := database.UpsertSource("Hacker News", 14400)
+	_, err := database.UpsertSource("Hacker News", "tech news", 14400)
 	if err != nil {
 		t.Fatalf("failed to insert source: %v", err)
 	}
@@ -71,7 +72,7 @@ func TestServer_GetStoriesBySource(t *testing.T) {
 	database := setupTestDB(t)
 	srv := NewServer(database)
 
-	sourceID, err := database.UpsertSource("Hacker News", 14400)
+	sourceID, err := database.UpsertSource("Hacker News", "tech news", 14400)
 	if err != nil {
 		t.Fatalf("failed to insert source: %v", err)
 	}
