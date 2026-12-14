@@ -35,6 +35,10 @@ func TestMigrateAddsContentStatusColumns(t *testing.T) {
 		);
 		INSERT INTO stories (title, url, story_url, full_content_tui)
 		VALUES ('old', 'https://example.com/old', 'https://example.com/old', 'existing content');
+		INSERT INTO stories (title, url, story_url, recap)
+		VALUES ('legacy-bad', 'https://example.com/bad', 'https://example.com/bad', 'Failed to generate summary: api down');
+		INSERT INTO stories (title, url, story_url, recap)
+		VALUES ('legacy-good', 'https://example.com/good', 'https://example.com/good', 'a real recap');
 		INSERT INTO sources (name, refresh_interval) VALUES ('Hacker News', 14400);
 	`); err != nil {
 		t.Fatalf("create old schema: %v", err)
@@ -59,6 +63,22 @@ func TestMigrateAddsContentStatusColumns(t *testing.T) {
 	var errorValue sql.NullString
 	if err := conn.QueryRow(`SELECT content_error FROM stories WHERE story_url = 'https://example.com/old'`).Scan(&errorValue); err != nil {
 		t.Fatalf("read error column: %v", err)
+	}
+
+	var recapStatus string
+	var recapError sql.NullString
+	if err := conn.QueryRow(`SELECT recap_status, recap_error FROM stories WHERE story_url = 'https://example.com/good'`).Scan(&recapStatus, &recapError); err != nil {
+		t.Fatalf("read legacy recap status: %v", err)
+	}
+	if recapStatus != "ready" || recapError.Valid {
+		t.Errorf("legacy good recap = status %q error %q, want ready with no error", recapStatus, recapError.String)
+	}
+
+	if err := conn.QueryRow(`SELECT recap_status, recap_error FROM stories WHERE story_url = 'https://example.com/bad'`).Scan(&recapStatus, &recapError); err != nil {
+		t.Fatalf("read failed recap status: %v", err)
+	}
+	if recapStatus != "failed" || !recapError.Valid {
+		t.Errorf("legacy failed recap = status %q error %q, want failed with an error", recapStatus, recapError.String)
 	}
 
 	if _, err := conn.Exec(`

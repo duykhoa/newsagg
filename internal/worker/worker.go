@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,7 +22,14 @@ const (
 	schedulerTick = 30 * time.Second
 	backoffBase   = 5 * time.Second
 	backoffMax    = 5 * time.Minute
+	// maxGenerationAttempts caps automatic retries of failed recap or full
+	// content generation. Manual regeneration bypasses the cap.
+	maxGenerationAttempts = 3
 )
+
+// ErrNothingToRegenerate is returned when a story already has all of its
+// generated content.
+var ErrNothingToRegenerate = errors.New("nothing to regenerate")
 
 // SourceDef describes a news source and how to fetch it.
 type SourceDef struct {
@@ -94,6 +102,9 @@ type Worker struct {
 
 	mu      sync.Mutex
 	running map[int64]bool
+	// regenerating guards against duplicate manual regeneration of the same
+	// story while a refresh is generating it or the user presses g twice.
+	regenerating map[string]bool
 
 	// events is a best-effort feed of completed refreshes. Sends never block;
 	// if the consumer is gone the event is simply dropped.
@@ -117,6 +128,7 @@ func NewWorker(database *db.DB, cfg *config.Config) (*Worker, error) {
 		stopCh:       make(chan struct{}),
 		wakeCh:       make(chan struct{}, 1),
 		running:      make(map[int64]bool),
+		regenerating: make(map[string]bool),
 		events:       make(chan Event, 32),
 	}, nil
 }
@@ -292,18 +304,13 @@ func (w *Worker) executeJob(ctx context.Context, job db.GetJobsRow) {
 	})
 
 	if w.provider != nil && len(stories) > 0 {
-		summaries, serr := w.provider.GenerateSummaries(stories)
-		if serr != nil {
-			log.Printf("worker: failed to generate summaries for %s: %v", job.Name, serr)
-		} else {
-			for i := range stories {
-				if i < len(summaries) {
-					stories[i].Recap = summaries[i]
-				}
-			}
-			w.persistRecaps(job, stories)
+		states, err := w.db.GetStoryGenerationStates(job.SourceID)
+		if err != nil {
+			log.Printf("worker: failed to load generation states for %s: %v", job.Name, err)
+			states = map[string]db.GetStoryGenerationStatesBySourceRow{}
 		}
 
+		w.generateRecaps(ctx, job, stories, states)
 		w.generateFullContent(ctx, job, stories, contentFnFor(job.Name))
 	}
 
@@ -338,38 +345,31 @@ func (w *Worker) executeJob(ctx context.Context, job db.GetJobsRow) {
 	})
 }
 
-// persistRecaps saves generated summaries onto already-persisted stories.
-func (w *Worker) persistRecaps(job db.GetJobsRow, stories []model.Story) {
-	for _, story := range stories {
-		if story.Recap == "" {
-			continue
-		}
-		if err := w.db.SaveStory(story, job.SourceID); err != nil {
-			log.Printf("worker: failed to save recap for %q: %v", story.StoryURL, err)
-		}
-	}
-}
-
-// generateFullContent fetches raw article content for stories that do not have
-// TUI content yet and cleans it up in batches. It is best-effort: failures are
-// recorded on the story so the detail view can report them. A nil contentFn
-// falls back to the worker's default raw content fetcher.
-func (w *Worker) generateFullContent(ctx context.Context, job db.GetJobsRow, stories []model.Story, contentFn func(url string) (string, error)) {
-	if contentFn == nil {
-		contentFn = w.fetchContent
-	}
-
-	existing, err := w.db.GetStoryURLsWithFullContent(job.SourceID)
-	if err != nil {
-		log.Printf("worker: failed to load existing full content for %s: %v", job.Name, err)
+// generateRecaps generates summaries for stories whose recap is missing or
+// failed, up to maxGenerationAttempts automatic tries per story.
+func (w *Worker) generateRecaps(ctx context.Context, job db.GetJobsRow, stories []model.Story, states map[string]db.GetStoryGenerationStatesBySourceRow) {
+	byURL := make(map[string]int, len(stories))
+	for i := range stories {
+		byURL[stories[i].StoryURL] = i
 	}
 
 	var pending []model.Story
 	for i := range stories {
-		if _, ok := existing[stories[i].StoryURL]; ok {
+		url := stories[i].StoryURL
+		if url == "" {
 			continue
 		}
-		if stories[i].StoryURL == "" {
+		state := states[url]
+		if state.RecapStatus == "ready" {
+			continue
+		}
+		if state.RecapStatus != "failed" && state.Recap.Valid && strings.TrimSpace(state.Recap.String) != "" {
+			continue
+		}
+		if state.RecapStatus == "failed" && state.RecapAttempts >= maxGenerationAttempts {
+			continue
+		}
+		if w.isRegenerating(url) {
 			continue
 		}
 
@@ -379,24 +379,129 @@ func (w *Worker) generateFullContent(ctx context.Context, job db.GetJobsRow, sto
 		default:
 		}
 
+		if err := w.db.MarkStoryRecapGenerating(url); err != nil {
+			log.Printf("worker: failed to mark recap generating for %q: %v", url, err)
+		}
+		w.emitStoryUpdated(job, url)
+		pending = append(pending, stories[i])
+	}
+	if len(pending) == 0 {
+		return
+	}
+
+	batchSize := w.cfg.BatchSize
+	if batchSize <= 0 {
+		batchSize = 25
+	}
+	for i := 0; i < len(pending); i += batchSize {
+		end := i + batchSize
+		if end > len(pending) {
+			end = len(pending)
+		}
+		batch := pending[i:end]
+
+		summaries, err := w.provider.GenerateSummaries(batch)
+		if err != nil {
+			log.Printf("worker: failed to generate summaries for %s: %v", job.Name, err)
+			for _, story := range batch {
+				w.failStoryRecap(job, story.StoryURL, err.Error())
+			}
+			continue
+		}
+		for j, story := range batch {
+			if j >= len(summaries) || strings.TrimSpace(summaries[j]) == "" {
+				w.failStoryRecap(job, story.StoryURL, "provider returned no summary")
+				continue
+			}
+			if err := w.db.SetStoryRecapReady(story.StoryURL, summaries[j]); err != nil {
+				log.Printf("worker: failed to save recap for %q: %v", story.StoryURL, err)
+				w.failStoryRecap(job, story.StoryURL, err.Error())
+				continue
+			}
+			if idx, ok := byURL[story.StoryURL]; ok {
+				stories[idx].Recap = summaries[j]
+			}
+			w.emitStoryUpdated(job, story.StoryURL)
+		}
+	}
+}
+
+// failStoryRecap records a recap-generation failure for a story.
+func (w *Worker) failStoryRecap(job db.GetJobsRow, storyURL, reason string) {
+	if storyURL == "" {
+		return
+	}
+	if err := w.db.SetStoryRecapFailed(storyURL, reason); err != nil {
+		log.Printf("worker: failed to record recap failure for %q: %v", storyURL, err)
+	}
+	w.emitStoryUpdated(job, storyURL)
+}
+
+// generateFullContent fetches raw article content for stories that do not have
+// TUI content yet and cleans it up in batches. Failed stories are retried on
+// later refreshes up to maxGenerationAttempts. A nil contentFn falls back to
+// the worker's default raw content fetcher.
+func (w *Worker) generateFullContent(ctx context.Context, job db.GetJobsRow, stories []model.Story, contentFn func(url string) (string, error)) {
+	if contentFn == nil {
+		contentFn = w.fetchContent
+	}
+
+	states, err := w.db.GetStoryGenerationStates(job.SourceID)
+	if err != nil {
+		log.Printf("worker: failed to load generation states for %s: %v", job.Name, err)
+		states = map[string]db.GetStoryGenerationStatesBySourceRow{}
+	}
+
+	var pending []model.Story
+	for i := range stories {
+		url := stories[i].StoryURL
+		if url == "" {
+			continue
+		}
+		state := states[url]
+		if state.ContentStatus == "ready" {
+			continue
+		}
+		if state.ContentStatus != "failed" && state.FullContentTui.Valid && strings.TrimSpace(state.FullContentTui.String) != "" {
+			continue
+		}
+		if state.ContentStatus == "failed" && state.ContentAttempts >= maxGenerationAttempts {
+			continue
+		}
+		if w.isRegenerating(url) {
+			continue
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+
+		if stories[i].RawContent == "" && state.RawContent.Valid {
+			stories[i].RawContent = state.RawContent.String
+		}
+
 		if stories[i].URL == "" {
 			w.failStoryContent(job, stories[i].StoryURL, "no article URL available")
 			continue
 		}
 
-		if err := w.db.MarkStoryGenerating(stories[i].StoryURL); err != nil {
-			log.Printf("worker: failed to mark %q generating: %v", stories[i].StoryURL, err)
+		if err := w.db.MarkStoryGenerating(url); err != nil {
+			log.Printf("worker: failed to mark %q generating: %v", url, err)
 		}
-		w.emitStoryUpdated(job, stories[i].StoryURL)
+		w.emitStoryUpdated(job, url)
 
-		raw, ferr := contentFn(stories[i].URL)
-		if ferr != nil {
-			log.Printf("worker: failed to fetch raw content for %q: %v", stories[i].URL, ferr)
-			w.failStoryContent(job, stories[i].StoryURL, fmt.Sprintf("fetch content: %v", ferr))
-			continue
+		if stories[i].RawContent == "" {
+			raw, ferr := contentFn(stories[i].URL)
+			if ferr != nil {
+				log.Printf("worker: failed to fetch raw content for %q: %v", stories[i].URL, ferr)
+				w.failStoryContent(job, url, fmt.Sprintf("fetch content: %v", ferr))
+				continue
+			}
+			stories[i].RawContent = truncateContent(raw, w.cfg.FullContentMaxChars)
 		}
 
-		stories[i].RawContent = truncateContent(raw, w.cfg.FullContentMaxChars)
 		if err := w.db.SaveStory(stories[i], job.SourceID); err != nil {
 			log.Printf("worker: failed to save raw content for %q: %v", stories[i].StoryURL, err)
 		}
@@ -442,6 +547,197 @@ func (w *Worker) generateFullContent(ctx context.Context, job db.GetJobsRow, sto
 	}
 
 	log.Printf("worker: generated full content for %d/%d stories from %s", generated, len(stories), job.Name)
+}
+
+// RegenerateStory retries only the recap and/or full content that is missing or
+// failed for a story. Attempt counters are reset so automatic retries get a
+// fresh budget. The generation itself runs in the background; progress is
+// reported through EventStoryUpdated.
+func (w *Worker) RegenerateStory(ctx context.Context, storyURL string) error {
+	if w.provider == nil {
+		return errors.New("no LLM provider configured")
+	}
+	if storyURL == "" {
+		return ErrNothingToRegenerate
+	}
+	if !w.beginRegeneration(storyURL) {
+		return errors.New("regeneration already in progress")
+	}
+
+	story, err := w.db.GetStoryByURL(ctx, storyURL)
+	if err != nil {
+		w.endRegeneration(storyURL)
+		return err
+	}
+
+	needRecap := story.RecapStatus == "failed" || !story.Recap.Valid || strings.TrimSpace(story.Recap.String) == ""
+	needContent := story.ContentStatus == "failed" || !story.FullContentTui.Valid || strings.TrimSpace(story.FullContentTui.String) == ""
+	if !needRecap && !needContent {
+		w.endRegeneration(storyURL)
+		return ErrNothingToRegenerate
+	}
+
+	if err := w.db.ResetStoryAttempts(storyURL); err != nil {
+		w.endRegeneration(storyURL)
+		return err
+	}
+
+	sourceName := w.sourceName(story.SourceID)
+	job := db.GetJobsRow{SourceID: sourceIDValue(story.SourceID), Name: sourceName}
+
+	if needRecap {
+		if err := w.db.MarkStoryRecapGenerating(storyURL); err != nil {
+			log.Printf("worker: failed to mark recap generating for %q: %v", storyURL, err)
+		}
+		w.emitStoryUpdated(job, storyURL)
+	}
+	if needContent {
+		if err := w.db.MarkStoryGenerating(storyURL); err != nil {
+			log.Printf("worker: failed to mark %q generating: %v", storyURL, err)
+		}
+		w.emitStoryUpdated(job, storyURL)
+	}
+
+	go func() {
+		defer w.endRegeneration(storyURL)
+		w.regenerateStory(ctx, job, story, needRecap, needContent, sourceName)
+	}()
+	return nil
+}
+
+func (w *Worker) regenerateStory(ctx context.Context, job db.GetJobsRow, story db.Story, needRecap, needContent bool, sourceName string) {
+	item := model.Story{
+		Title:          story.Title,
+		URL:            story.Url,
+		StoryURL:       story.StoryUrl,
+		Source:         sourceName,
+		Recap:          story.Recap.String,
+		RawContent:     story.RawContent.String,
+		FullContentTui: story.FullContentTui.String,
+	}
+
+	if needRecap {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+
+		summaries, err := w.provider.GenerateSummaries([]model.Story{item})
+		switch {
+		case err != nil:
+			w.failStoryRecap(job, item.StoryURL, err.Error())
+		case len(summaries) == 0 || strings.TrimSpace(summaries[0]) == "":
+			w.failStoryRecap(job, item.StoryURL, "provider returned no summary")
+		default:
+			if serr := w.db.SetStoryRecapReady(item.StoryURL, summaries[0]); serr != nil {
+				w.failStoryRecap(job, item.StoryURL, serr.Error())
+			} else {
+				item.Recap = summaries[0]
+				w.emitStoryUpdated(job, item.StoryURL)
+			}
+		}
+	}
+
+	if !needContent {
+		return
+	}
+
+	select {
+	case <-ctx.Done():
+		return
+	default:
+	}
+
+	if item.URL == "" {
+		w.failStoryContent(job, item.StoryURL, "no article URL available")
+		return
+	}
+
+	if strings.TrimSpace(item.RawContent) == "" {
+		contentFn := contentFnFor(sourceName)
+		if contentFn == nil {
+			contentFn = w.fetchContent
+		}
+		raw, ferr := contentFn(item.URL)
+		if ferr != nil {
+			w.failStoryContent(job, item.StoryURL, fmt.Sprintf("fetch content: %v", ferr))
+			return
+		}
+		item.RawContent = truncateContent(raw, w.cfg.FullContentMaxChars)
+		if err := w.db.SaveStory(item, job.SourceID); err != nil {
+			log.Printf("worker: failed to save raw content for %q: %v", item.StoryURL, err)
+		}
+	}
+
+	if strings.TrimSpace(item.RawContent) == "" {
+		w.failStoryContent(job, item.StoryURL, "no raw content available")
+		return
+	}
+
+	contents, err := w.provider.GenerateFullContentsTUI([]model.Story{item})
+	switch {
+	case err != nil:
+		w.failStoryContent(job, item.StoryURL, err.Error())
+	case len(contents) == 0 || strings.TrimSpace(contents[0]) == "":
+		w.failStoryContent(job, item.StoryURL, "provider returned no content")
+	default:
+		if serr := w.db.SetStoryContentReady(item.StoryURL, contents[0]); serr != nil {
+			w.failStoryContent(job, item.StoryURL, serr.Error())
+		} else {
+			w.emitStoryUpdated(job, item.StoryURL)
+		}
+	}
+}
+
+func (w *Worker) beginRegeneration(storyURL string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.regenerating == nil {
+		w.regenerating = make(map[string]bool)
+	}
+	if w.regenerating[storyURL] {
+		return false
+	}
+	w.regenerating[storyURL] = true
+	return true
+}
+
+func (w *Worker) endRegeneration(storyURL string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.regenerating, storyURL)
+}
+
+func (w *Worker) isRegenerating(storyURL string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.regenerating[storyURL]
+}
+
+// sourceName resolves a source ID to its name for logging and prompt context.
+func (w *Worker) sourceName(sourceID sql.NullInt64) string {
+	if !sourceID.Valid {
+		return ""
+	}
+	sources, err := w.db.GetSources(context.Background())
+	if err != nil {
+		log.Printf("worker: failed to resolve source %d: %v", sourceID.Int64, err)
+		return ""
+	}
+	for _, src := range sources {
+		if src.ID == sourceID.Int64 {
+			return src.Name
+		}
+	}
+	return ""
+}
+
+func sourceIDValue(id sql.NullInt64) int64 {
+	if !id.Valid {
+		return 0
+	}
+	return id.Int64
 }
 
 // failStoryContent records a content-generation failure for a story.

@@ -61,7 +61,8 @@ func (db *DB) SetStoryContentReady(storyURL, content string) error {
 	})
 }
 
-// SetStoryContentFailed marks full content generation as failed and records why.
+// SetStoryContentFailed marks full content generation as failed, records why,
+// and counts the attempt.
 func (db *DB) SetStoryContentFailed(storyURL, reason string) error {
 	return db.Queries.SetStoryContentFailed(context.Background(), SetStoryContentFailedParams{
 		ContentError: sql.NullString{String: reason, Valid: reason != ""},
@@ -69,18 +70,49 @@ func (db *DB) SetStoryContentFailed(storyURL, reason string) error {
 	})
 }
 
-// GetStoryURLsWithFullContent returns the story URLs for a source that already
-// have generated TUI content, so repeated refreshes can skip them.
-func (db *DB) GetStoryURLsWithFullContent(sourceID int64) (map[string]struct{}, error) {
-	ctx := context.Background()
-	urls, err := db.Queries.GetStoryURLsWithFullContent(ctx, sql.NullInt64{Int64: sourceID, Valid: true})
+// MarkStoryRecapGenerating records that the recap is currently being generated.
+func (db *DB) MarkStoryRecapGenerating(storyURL string) error {
+	return db.Queries.MarkStoryRecapGenerating(context.Background(), storyURL)
+}
+
+// SetStoryRecapReady stores a generated recap and marks it ready.
+func (db *DB) SetStoryRecapReady(storyURL, recap string) error {
+	return db.Queries.SetStoryRecapReady(context.Background(), SetStoryRecapReadyParams{
+		Recap:    sql.NullString{String: recap, Valid: recap != ""},
+		StoryUrl: storyURL,
+	})
+}
+
+// SetStoryRecapFailed marks recap generation as failed, records why, and
+// counts the attempt.
+func (db *DB) SetStoryRecapFailed(storyURL, reason string) error {
+	return db.Queries.SetStoryRecapFailed(context.Background(), SetStoryRecapFailedParams{
+		RecapError: sql.NullString{String: reason, Valid: reason != ""},
+		StoryUrl:   storyURL,
+	})
+}
+
+// ResetStoryAttempts clears retry counters so a manual regeneration is allowed
+// to run and subsequent automatic retries start fresh.
+func (db *DB) ResetStoryAttempts(storyURL string) error {
+	return db.Queries.ResetStoryAttempts(context.Background(), storyURL)
+}
+
+// GetStoryByURL returns the full story row for manual regeneration.
+func (db *DB) GetStoryByURL(ctx context.Context, storyURL string) (Story, error) {
+	return db.Queries.GetStoryByURL(ctx, storyURL)
+}
+
+// GetStoryGenerationStates returns the generation state of every story for a
+// source keyed by story_url.
+func (db *DB) GetStoryGenerationStates(sourceID int64) (map[string]GetStoryGenerationStatesBySourceRow, error) {
+	rows, err := db.Queries.GetStoryGenerationStatesBySource(context.Background(), sql.NullInt64{Int64: sourceID, Valid: true})
 	if err != nil {
 		return nil, err
 	}
-
-	result := make(map[string]struct{}, len(urls))
-	for _, u := range urls {
-		result[u] = struct{}{}
+	result := make(map[string]GetStoryGenerationStatesBySourceRow, len(rows))
+	for _, row := range rows {
+		result[row.StoryUrl] = row
 	}
 	return result, nil
 }

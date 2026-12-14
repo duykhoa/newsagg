@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -77,7 +78,7 @@ func (t *TUI) Run() error {
 		SetScrollable(true).
 		SetWrap(true).
 		SetDynamicColors(true)
-	t.detailView.SetBorder(true).SetTitle(" Story Detail (Esc to go back, o to open URL) ")
+	t.detailView.SetBorder(true).SetTitle(" Story Detail (Esc to go back, o to open URL, g to regenerate) ")
 
 	t.statusBar = tview.NewTextView().
 		SetDynamicColors(true).
@@ -138,6 +139,14 @@ func (t *TUI) Run() error {
 			name, _ := t.pages.GetFrontPage()
 			if name == "detail" && t.detailRow.Url != "" {
 				exec.Command("xdg-open", t.detailRow.Url).Start()
+				return nil
+			}
+		}
+
+		if event.Rune() == 'g' || event.Rune() == 'G' {
+			name, _ := t.pages.GetFrontPage()
+			if name == "detail" {
+				t.regenerateDetail()
 				return nil
 			}
 		}
@@ -507,15 +516,44 @@ func (t *TUI) loadDetail() {
 	}()
 }
 
+// regenerateDetail retries the failed or missing generated content for the
+// story currently open in the detail view.
+func (t *TUI) regenerateDetail() {
+	if t.jobs == nil {
+		t.setStatus("Regeneration is unavailable")
+		return
+	}
+	if t.detailRow.StoryUrl == "" {
+		t.setStatus("Nothing to regenerate")
+		return
+	}
+
+	if err := t.jobs.RegenerateStory(t.ctx, t.detailRow.StoryUrl); err != nil {
+		if errors.Is(err, worker.ErrNothingToRegenerate) {
+			t.setStatus("Nothing to regenerate")
+		} else {
+			t.setStatus(fmt.Sprintf("Regenerate failed: %v", err))
+		}
+		return
+	}
+
+	t.setStatus("Regenerating story...")
+	t.watchDetail(t.detailRow.ID)
+}
+
 // showDetail renders a story in the detail view and starts polling while its
 // full content is still being generated.
 func (t *TUI) showDetail(detail db.Story) {
 	t.stopDetailWatch()
 	t.detailRow = detail
 	t.detailView.SetText(t.renderDetail(detail))
-	if detail.ContentStatus != "ready" && detail.ContentStatus != "failed" {
+	if !isTerminalStatus(detail.ContentStatus) || !isTerminalStatus(detail.RecapStatus) {
 		t.watchDetail(detail.ID)
 	}
+}
+
+func isTerminalStatus(status string) bool {
+	return status == "ready" || status == "failed"
 }
 
 // watchDetail refreshes the open detail view until content generation finishes.
@@ -539,7 +577,7 @@ func (t *TUI) watchDetail(storyID int64) {
 					continue
 				}
 
-				terminal := detail.ContentStatus == "ready" || detail.ContentStatus == "failed"
+				terminal := isTerminalStatus(detail.ContentStatus) && isTerminalStatus(detail.RecapStatus)
 				t.app.QueueUpdateDraw(func() {
 					if t.detailRow.ID != storyID {
 						return
@@ -609,10 +647,18 @@ func (t *TUI) renderDetail(detail db.Story) string {
 	}
 
 	sb.WriteString("\n[yellow]Recap:[white]\n")
-	if strings.TrimSpace(detail.Recap.String) == "" {
-		sb.WriteString("[gray]Recap not generated yet[white]\n")
-	} else {
+	switch {
+	case detail.RecapStatus == "failed":
+		sb.WriteString("[red]Failed to generate recap[white]\n")
+		if detail.RecapError.Valid && detail.RecapError.String != "" {
+			sb.WriteString("[gray]" + tview.Escape(detail.RecapError.String) + "[white]\n")
+		}
+	case detail.RecapStatus == "generating":
+		sb.WriteString("[yellow]Generating recap...[white]\n")
+	case strings.TrimSpace(detail.Recap.String) != "":
 		sb.WriteString(detail.Recap.String + "\n")
+	default:
+		sb.WriteString("[gray]Recap not generated yet[white]\n")
 	}
 
 	sb.WriteString("\n[yellow]Full Content:[white]\n")

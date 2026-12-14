@@ -72,12 +72,16 @@ func TestSaveStoryPreservesGeneratedContentOnUpsert(t *testing.T) {
 		t.Errorf("raw content = %q, want %q", detail.RawContent.String, "<html>raw</html>")
 	}
 
-	urls, err := database.GetStoryURLsWithFullContent(sourceID)
+	states, err := database.GetStoryGenerationStates(sourceID)
 	if err != nil {
-		t.Fatalf("get story URLs with full content: %v", err)
+		t.Fatalf("get story generation states: %v", err)
 	}
-	if _, ok := urls[story.StoryURL]; !ok {
-		t.Errorf("expected %q in full-content URL set", story.StoryURL)
+	state, ok := states[story.StoryURL]
+	if !ok {
+		t.Fatalf("expected %q in generation states", story.StoryURL)
+	}
+	if state.FullContentTui.String != "# cleaned article" || state.ContentStatus != "pending" {
+		t.Errorf("state = %#v, want stored content with status pending", state)
 	}
 }
 

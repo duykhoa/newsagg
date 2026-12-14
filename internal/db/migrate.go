@@ -15,6 +15,10 @@ func Migrate(conn *sql.DB) error {
 	}{
 		{"stories", "content_status", "TEXT NOT NULL DEFAULT 'pending'"},
 		{"stories", "content_error", "TEXT"},
+		{"stories", "content_attempts", "INTEGER NOT NULL DEFAULT 0"},
+		{"stories", "recap_status", "TEXT NOT NULL DEFAULT 'pending'"},
+		{"stories", "recap_error", "TEXT"},
+		{"stories", "recap_attempts", "INTEGER NOT NULL DEFAULT 0"},
 		{"sources", "category", "TEXT NOT NULL DEFAULT 'tech news'"},
 	}
 
@@ -39,6 +43,24 @@ func Migrate(conn *sql.DB) error {
 			AND full_content_tui IS NOT NULL AND full_content_tui != ''
 	`); err != nil {
 		return fmt.Errorf("backfill content status: %w", err)
+	}
+
+	// Recaps predate recap_status. Older failures were stored as recap text, so
+	// recognize that prefix and record them as failed instead of ready.
+	if _, err := conn.Exec(`
+		UPDATE stories SET recap_status = 'failed', recap_error = recap
+		WHERE (recap_status IS NULL OR recap_status = 'pending')
+			AND recap LIKE 'Failed to generate summary:%'
+	`); err != nil {
+		return fmt.Errorf("backfill failed recap status: %w", err)
+	}
+	if _, err := conn.Exec(`
+		UPDATE stories SET recap_status = 'ready'
+		WHERE (recap_status IS NULL OR recap_status = 'pending')
+			AND recap IS NOT NULL AND recap != ''
+			AND recap NOT LIKE 'Failed to generate summary:%'
+	`); err != nil {
+		return fmt.Errorf("backfill recap status: %w", err)
 	}
 
 	return nil

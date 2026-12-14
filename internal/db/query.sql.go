@@ -129,7 +129,7 @@ func (q *Queries) GetSources(ctx context.Context) ([]Source, error) {
 }
 
 const getStoriesBySource = `-- name: GetStoriesBySource :many
-SELECT id, title, url, story_url, points, published_at, recap, full_content_tui, content_status, content_error FROM stories WHERE source_id = ? ORDER BY id DESC LIMIT ? OFFSET ?
+SELECT id, title, url, story_url, points, published_at, recap, full_content_tui, content_status, content_error, recap_status, recap_error FROM stories WHERE source_id = ? ORDER BY id DESC LIMIT ? OFFSET ?
 `
 
 type GetStoriesBySourceParams struct {
@@ -149,6 +149,8 @@ type GetStoriesBySourceRow struct {
 	FullContentTui sql.NullString
 	ContentStatus  string
 	ContentError   sql.NullString
+	RecapStatus    string
+	RecapError     sql.NullString
 }
 
 func (q *Queries) GetStoriesBySource(ctx context.Context, arg GetStoriesBySourceParams) ([]GetStoriesBySourceRow, error) {
@@ -171,6 +173,8 @@ func (q *Queries) GetStoriesBySource(ctx context.Context, arg GetStoriesBySource
 			&i.FullContentTui,
 			&i.ContentStatus,
 			&i.ContentError,
+			&i.RecapStatus,
+			&i.RecapError,
 		); err != nil {
 			return nil, err
 		}
@@ -185,8 +189,36 @@ func (q *Queries) GetStoriesBySource(ctx context.Context, arg GetStoriesBySource
 	return items, nil
 }
 
+const getStoryByURL = `-- name: GetStoryByURL :one
+SELECT id, source_id, title, url, story_url, points, published_at, raw_content, recap, full_content_tui, content_status, content_error, content_attempts, recap_status, recap_error, recap_attempts FROM stories WHERE story_url = ?
+`
+
+func (q *Queries) GetStoryByURL(ctx context.Context, storyUrl string) (Story, error) {
+	row := q.db.QueryRowContext(ctx, getStoryByURL, storyUrl)
+	var i Story
+	err := row.Scan(
+		&i.ID,
+		&i.SourceID,
+		&i.Title,
+		&i.Url,
+		&i.StoryUrl,
+		&i.Points,
+		&i.PublishedAt,
+		&i.RawContent,
+		&i.Recap,
+		&i.FullContentTui,
+		&i.ContentStatus,
+		&i.ContentError,
+		&i.ContentAttempts,
+		&i.RecapStatus,
+		&i.RecapError,
+		&i.RecapAttempts,
+	)
+	return i, err
+}
+
 const getStoryDetail = `-- name: GetStoryDetail :one
-SELECT id, source_id, title, url, story_url, points, published_at, raw_content, recap, full_content_tui, content_status, content_error FROM stories WHERE id = ?
+SELECT id, source_id, title, url, story_url, points, published_at, raw_content, recap, full_content_tui, content_status, content_error, content_attempts, recap_status, recap_error, recap_attempts FROM stories WHERE id = ?
 `
 
 func (q *Queries) GetStoryDetail(ctx context.Context, id int64) (Story, error) {
@@ -205,27 +237,57 @@ func (q *Queries) GetStoryDetail(ctx context.Context, id int64) (Story, error) {
 		&i.FullContentTui,
 		&i.ContentStatus,
 		&i.ContentError,
+		&i.ContentAttempts,
+		&i.RecapStatus,
+		&i.RecapError,
+		&i.RecapAttempts,
 	)
 	return i, err
 }
 
-const getStoryURLsWithFullContent = `-- name: GetStoryURLsWithFullContent :many
-SELECT story_url FROM stories WHERE source_id = ? AND full_content_tui IS NOT NULL AND full_content_tui != ''
+const getStoryGenerationStatesBySource = `-- name: GetStoryGenerationStatesBySource :many
+SELECT story_url, raw_content, full_content_tui, content_status, content_error, content_attempts,
+	recap, recap_status, recap_error, recap_attempts
+FROM stories WHERE source_id = ?
 `
 
-func (q *Queries) GetStoryURLsWithFullContent(ctx context.Context, sourceID sql.NullInt64) ([]string, error) {
-	rows, err := q.db.QueryContext(ctx, getStoryURLsWithFullContent, sourceID)
+type GetStoryGenerationStatesBySourceRow struct {
+	StoryUrl        string
+	RawContent      sql.NullString
+	FullContentTui  sql.NullString
+	ContentStatus   string
+	ContentError    sql.NullString
+	ContentAttempts int64
+	Recap           sql.NullString
+	RecapStatus     string
+	RecapError      sql.NullString
+	RecapAttempts   int64
+}
+
+func (q *Queries) GetStoryGenerationStatesBySource(ctx context.Context, sourceID sql.NullInt64) ([]GetStoryGenerationStatesBySourceRow, error) {
+	rows, err := q.db.QueryContext(ctx, getStoryGenerationStatesBySource, sourceID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []string
+	var items []GetStoryGenerationStatesBySourceRow
 	for rows.Next() {
-		var story_url string
-		if err := rows.Scan(&story_url); err != nil {
+		var i GetStoryGenerationStatesBySourceRow
+		if err := rows.Scan(
+			&i.StoryUrl,
+			&i.RawContent,
+			&i.FullContentTui,
+			&i.ContentStatus,
+			&i.ContentError,
+			&i.ContentAttempts,
+			&i.Recap,
+			&i.RecapStatus,
+			&i.RecapError,
+			&i.RecapAttempts,
+		); err != nil {
 			return nil, err
 		}
-		items = append(items, story_url)
+		items = append(items, i)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
@@ -292,6 +354,15 @@ func (q *Queries) MarkStoryGenerating(ctx context.Context, storyUrl string) erro
 	return err
 }
 
+const markStoryRecapGenerating = `-- name: MarkStoryRecapGenerating :exec
+UPDATE stories SET recap_status = 'generating', recap_error = NULL WHERE story_url = ?
+`
+
+func (q *Queries) MarkStoryRecapGenerating(ctx context.Context, storyUrl string) error {
+	_, err := q.db.ExecContext(ctx, markStoryRecapGenerating, storyUrl)
+	return err
+}
+
 const requeueJobByName = `-- name: RequeueJobByName :exec
 UPDATE jobs SET next_run_at = ?, updated_at = ?
 WHERE source_id = (SELECT id FROM sources WHERE name = ?)
@@ -320,6 +391,15 @@ type ResetInterruptedJobsParams struct {
 
 func (q *Queries) ResetInterruptedJobs(ctx context.Context, arg ResetInterruptedJobsParams) error {
 	_, err := q.db.ExecContext(ctx, resetInterruptedJobs, arg.NextRunAt, arg.UpdatedAt)
+	return err
+}
+
+const resetStoryAttempts = `-- name: ResetStoryAttempts :exec
+UPDATE stories SET content_attempts = 0, recap_attempts = 0 WHERE story_url = ?
+`
+
+func (q *Queries) ResetStoryAttempts(ctx context.Context, storyUrl string) error {
+	_, err := q.db.ExecContext(ctx, resetStoryAttempts, storyUrl)
 	return err
 }
 
@@ -385,7 +465,7 @@ func (q *Queries) SeedJob(ctx context.Context, arg SeedJobParams) error {
 }
 
 const setStoryContentFailed = `-- name: SetStoryContentFailed :exec
-UPDATE stories SET content_status = 'failed', content_error = ? WHERE story_url = ?
+UPDATE stories SET content_status = 'failed', content_error = ?, content_attempts = content_attempts + 1 WHERE story_url = ?
 `
 
 type SetStoryContentFailedParams struct {
@@ -409,6 +489,34 @@ type SetStoryContentReadyParams struct {
 
 func (q *Queries) SetStoryContentReady(ctx context.Context, arg SetStoryContentReadyParams) error {
 	_, err := q.db.ExecContext(ctx, setStoryContentReady, arg.FullContentTui, arg.StoryUrl)
+	return err
+}
+
+const setStoryRecapFailed = `-- name: SetStoryRecapFailed :exec
+UPDATE stories SET recap_status = 'failed', recap_error = ?, recap_attempts = recap_attempts + 1 WHERE story_url = ?
+`
+
+type SetStoryRecapFailedParams struct {
+	RecapError sql.NullString
+	StoryUrl   string
+}
+
+func (q *Queries) SetStoryRecapFailed(ctx context.Context, arg SetStoryRecapFailedParams) error {
+	_, err := q.db.ExecContext(ctx, setStoryRecapFailed, arg.RecapError, arg.StoryUrl)
+	return err
+}
+
+const setStoryRecapReady = `-- name: SetStoryRecapReady :exec
+UPDATE stories SET recap = ?, recap_status = 'ready', recap_error = NULL WHERE story_url = ?
+`
+
+type SetStoryRecapReadyParams struct {
+	Recap    sql.NullString
+	StoryUrl string
+}
+
+func (q *Queries) SetStoryRecapReady(ctx context.Context, arg SetStoryRecapReadyParams) error {
+	_, err := q.db.ExecContext(ctx, setStoryRecapReady, arg.Recap, arg.StoryUrl)
 	return err
 }
 

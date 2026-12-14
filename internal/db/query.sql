@@ -20,9 +20,6 @@ ON CONFLICT (story_url) DO UPDATE SET
 	recap = COALESCE(excluded.recap, stories.recap),
 	full_content_tui = COALESCE(excluded.full_content_tui, stories.full_content_tui);
 
--- name: GetStoryURLsWithFullContent :many
-SELECT story_url FROM stories WHERE source_id = ? AND full_content_tui IS NOT NULL AND full_content_tui != '';
-
 -- name: MarkStoryGenerating :exec
 UPDATE stories SET content_status = 'generating', content_error = NULL WHERE story_url = ?;
 
@@ -30,16 +27,36 @@ UPDATE stories SET content_status = 'generating', content_error = NULL WHERE sto
 UPDATE stories SET full_content_tui = ?, content_status = 'ready', content_error = NULL WHERE story_url = ?;
 
 -- name: SetStoryContentFailed :exec
-UPDATE stories SET content_status = 'failed', content_error = ? WHERE story_url = ?;
+UPDATE stories SET content_status = 'failed', content_error = ?, content_attempts = content_attempts + 1 WHERE story_url = ?;
+
+-- name: MarkStoryRecapGenerating :exec
+UPDATE stories SET recap_status = 'generating', recap_error = NULL WHERE story_url = ?;
+
+-- name: SetStoryRecapReady :exec
+UPDATE stories SET recap = ?, recap_status = 'ready', recap_error = NULL WHERE story_url = ?;
+
+-- name: SetStoryRecapFailed :exec
+UPDATE stories SET recap_status = 'failed', recap_error = ?, recap_attempts = recap_attempts + 1 WHERE story_url = ?;
+
+-- name: ResetStoryAttempts :exec
+UPDATE stories SET content_attempts = 0, recap_attempts = 0 WHERE story_url = ?;
 
 -- name: GetStoriesBySource :many
-SELECT id, title, url, story_url, points, published_at, recap, full_content_tui, content_status, content_error FROM stories WHERE source_id = ? ORDER BY id DESC LIMIT ? OFFSET ?;
+SELECT id, title, url, story_url, points, published_at, recap, full_content_tui, content_status, content_error, recap_status, recap_error FROM stories WHERE source_id = ? ORDER BY id DESC LIMIT ? OFFSET ?;
+
+-- name: GetStoryGenerationStatesBySource :many
+SELECT story_url, raw_content, full_content_tui, content_status, content_error, content_attempts,
+	recap, recap_status, recap_error, recap_attempts
+FROM stories WHERE source_id = ?;
 
 -- name: GetSources :many
 SELECT id, name, category, last_refreshed_at, refresh_interval FROM sources ORDER BY id;
 
 -- name: GetStoryDetail :one
-SELECT id, source_id, title, url, story_url, points, published_at, raw_content, recap, full_content_tui, content_status, content_error FROM stories WHERE id = ?;
+SELECT id, source_id, title, url, story_url, points, published_at, raw_content, recap, full_content_tui, content_status, content_error, content_attempts, recap_status, recap_error, recap_attempts FROM stories WHERE id = ?;
+
+-- name: GetStoryByURL :one
+SELECT id, source_id, title, url, story_url, points, published_at, raw_content, recap, full_content_tui, content_status, content_error, content_attempts, recap_status, recap_error, recap_attempts FROM stories WHERE story_url = ?;
 
 -- name: SeedJob :exec
 INSERT INTO jobs (source_id, refresh_interval, state, next_run_at, retry_count, updated_at)

@@ -30,16 +30,20 @@ type Source struct {
 }
 
 type Story struct {
-	ID             int64
-	SourceID       sql.NullInt64
-	Title          string
-	Url            string
-	StoryUrl       string
-	Points         sql.NullInt64
-	PublishedAt    sql.NullTime
-	RawContent     sql.NullString
-	Recap          sql.NullString
-	FullContentTui sql.NullString
-	ContentStatus  string
-	ContentError   sql.NullString
+	ID              int64
+	SourceID        sql.NullInt64
+	Title           string
+	Url             string
+	StoryUrl        string
+	Points          sql.NullInt64
+	PublishedAt     sql.NullTime
+	RawContent      sql.NullString
+	Recap           sql.NullString
+	FullContentTui  sql.NullString
+	ContentStatus   string
+	ContentError    sql.NullString
+	ContentAttempts int64
+	RecapStatus     string
+	RecapError      sql.NullString
+	RecapAttempts   int64
 }
