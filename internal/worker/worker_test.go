@@ -36,6 +36,7 @@ func TestDefaultSourceCategories(t *testing.T) {
 		"Lobsters":         "tech news",
 		"TLDR":             "tech news",
 		"BleepingComputer": "security",
+		"KrebsOnSecurity":  "security",
 	}
 
 	if len(DefaultSources) != len(want) {
@@ -52,5 +53,8 @@ func TestDefaultSourceCategories(t *testing.T) {
 
 	if contentFnFor("BleepingComputer") == nil {
 		t.Error("BleepingComputer has no content fetcher")
+	}
+	if contentFnFor("KrebsOnSecurity") == nil {
+		t.Error("KrebsOnSecurity has no content fetcher")
 	}
 }

@@ -9,7 +9,10 @@ import (
 	"news-terminal/internal/model"
 )
 
-const bleepingComputerFeedURL = "https://www.bleepingcomputer.com/feed/"
+const (
+	bleepingComputerFeedURL = "https://www.bleepingcomputer.com/feed/"
+	krebsOnSecurityFeedURL  = "https://krebsonsecurity.com/feed/"
+)
 
 type rssFeed struct {
 	Channel rssChannel `xml:"channel"`
@@ -30,6 +33,12 @@ type rssItem struct {
 // points at the full article, which the worker later fetches and cleans up.
 func FetchBleepingComputer(limit int) ([]model.Story, error) {
 	return fetchRSSStories(bleepingComputerFeedURL, "BleepingComputer", limit)
+}
+
+// FetchKrebsOnSecurity loads the Krebs on Security RSS feed. Each item's link
+// points at the full article, which the worker later fetches and cleans up.
+func FetchKrebsOnSecurity(limit int) ([]model.Story, error) {
+	return fetchRSSStories(krebsOnSecurityFeedURL, "KrebsOnSecurity", limit)
 }
 
 func fetchRSSStories(feedURL, sourceName string, limit int) ([]model.Story, error) {

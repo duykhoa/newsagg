@@ -52,6 +52,13 @@ var DefaultSources = []SourceDef{
 		ContentFn:       scraper.FetchBleepingComputerContent,
 		RefreshInterval: 4 * time.Hour,
 	},
+	{
+		Name:            "KrebsOnSecurity",
+		Category:        "security",
+		FetchFn:         scraper.FetchKrebsOnSecurity,
+		ContentFn:       scraper.FetchKrebsOnSecurityContent,
+		RefreshInterval: 4 * time.Hour,
+	},
 }
 
 // Job is an immutable snapshot of a persisted refresh job.

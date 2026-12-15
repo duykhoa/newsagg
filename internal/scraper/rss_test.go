@@ -129,3 +129,52 @@ func TestExtractBleepingComputerArticleFallsBack(t *testing.T) {
 		t.Errorf("fallback content = %q, want full page", content)
 	}
 }
+
+func TestExtractKrebsOnSecurityArticle(t *testing.T) {
+	page := `<!doctype html><html><body>
+		<nav>Navigation noise</nav>
+		<article class="post">
+			<h1>Patch Tuesday</h1>
+			<div class="entry-content">
+				<p>Microsoft patched more than 1,300 flaws.</p>
+				<div class="wp-caption"><img src="data:image/gif;base64,AAAA"><p class="wp-caption-text">Observed activity</p></div>
+				<div class="sharedaddy">Share this</div>
+				<div class="jp-relatedposts">Related posts</div>
+				<script>alert('noise')</script>
+			</div>
+		</article>
+		<section id="comments"><article class="comment">Reader comment noise</article></section>
+		<footer>Footer noise</footer>
+	</body></html>`
+
+	content, err := extractKrebsOnSecurityArticle([]byte(page))
+	if err != nil {
+		t.Fatalf("extract article: %v", err)
+	}
+
+	if !strings.Contains(content, "Microsoft patched more than 1,300 flaws") {
+		t.Errorf("article body missing: %q", content)
+	}
+	if !strings.Contains(content, "Observed activity") {
+		t.Errorf("caption missing: %q", content)
+	}
+	for _, noise := range []string{"Navigation noise", "Footer noise", "Reader comment noise", "Share this", "Related posts", "alert"} {
+		if strings.Contains(content, noise) {
+			t.Errorf("article body contains noise %q: %q", noise, content)
+		}
+	}
+	if strings.Contains(content, "base64") {
+		t.Errorf("article body still contains image data: %q", content)
+	}
+}
+
+func TestExtractKrebsOnSecurityArticleFallsBack(t *testing.T) {
+	page := "<html><body><p>No article selector here</p></body></html>"
+	content, err := extractKrebsOnSecurityArticle([]byte(page))
+	if err != nil {
+		t.Fatalf("extract article: %v", err)
+	}
+	if content != page {
+		t.Errorf("fallback content = %q, want full page", content)
+	}
+}
