@@ -10,9 +10,18 @@ llm_provider: "gemini"
 batch_size: 25
 
 # Full article cleanup is much larger than summaries, so it uses a smaller
-# batch and truncates each article before sending it to the LLM.
+# batch and truncates each article before sending it to the LLM. Input is
+# retried with progressively smaller limits (max_chars, half, quarter) when
+# the model returns truncated or invalid output.
 full_content_batch_size: 3
 full_content_max_chars: 20000
+# Cleaned article output is capped at this many characters after decoding.
+full_content_max_output_chars: 6000
+
+# Per-request LLM limits. Lower the token limit if responses are truncated;
+# raise it if cleaned articles hit the output limit.
+llm_max_output_tokens: 16384
+llm_request_timeout_seconds: 120
 
 # Ollama settings
 ollama_endpoint: "http://localhost:11434"

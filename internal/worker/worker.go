@@ -122,7 +122,15 @@ type Worker struct {
 
 // NewWorker creates a worker. It does not start any goroutines.
 func NewWorker(database *db.DB, cfg *config.Config) (*Worker, error) {
-	provider, err := recap.NewProvider(cfg.Provider, cfg.OllamaEndpoint, cfg.OllamaModel, cfg.GeminiAPIKey, cfg.GeminiModel)
+	provider, err := recap.NewProviderWithOptions(recap.ProviderOptions{
+		Provider:        cfg.Provider,
+		OllamaEndpoint:  cfg.OllamaEndpoint,
+		OllamaModel:     cfg.OllamaModel,
+		GeminiAPIKey:    cfg.GeminiAPIKey,
+		GeminiModel:     cfg.GeminiModel,
+		MaxOutputTokens: cfg.LLMMaxOutputTokens,
+		RequestTimeout:  cfg.LLMRequestTimeout(),
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -486,7 +494,9 @@ func (w *Worker) generateFullContent(ctx context.Context, job db.GetJobsRow, sto
 		}
 
 		if stories[i].RawContent == "" && state.RawContent.Valid {
-			stories[i].RawContent = state.RawContent.String
+			stories[i].RawContent = truncateContent(state.RawContent.String, w.cfg.FullContentMaxChars)
+		} else if stories[i].RawContent != "" {
+			stories[i].RawContent = truncateContent(stories[i].RawContent, w.cfg.FullContentMaxChars)
 		}
 
 		if stories[i].URL == "" {
@@ -519,13 +529,14 @@ func (w *Worker) generateFullContent(ctx context.Context, job db.GetJobsRow, sto
 		return
 	}
 
-	genErr := recap.GenerateFullContents(w.provider, pending, w.cfg.FullContentBatchSize)
-	if genErr != nil {
-		log.Printf("worker: failed to generate full content for %s: %v", job.Name, genErr)
-	}
-	failure := "full content generation failed"
-	if genErr != nil {
-		failure = genErr.Error()
+	failures := recap.GenerateFullContents(w.provider, pending, w.cfg.FullContentBatchSize, recap.FullContentOptions{
+		MaxInputChars:  w.cfg.FullContentMaxChars,
+		MaxOutputChars: w.cfg.FullContentMaxOutputChars,
+	})
+	failureByIndex := make(map[int]error, len(failures))
+	for _, failure := range failures {
+		failureByIndex[failure.Index] = failure.Err
+		log.Printf("worker: failed to generate full content for %q: %v", failure.StoryURL, failure.Err)
 	}
 
 	// pending holds copies, so copy generated content back onto the stories
@@ -536,9 +547,13 @@ func (w *Worker) generateFullContent(ctx context.Context, job db.GetJobsRow, sto
 	}
 
 	generated := 0
-	for _, story := range pending {
+	for i, story := range pending {
 		if story.FullContentTui == "" {
-			w.failStoryContent(job, story.StoryURL, failure)
+			reason := "full content generation failed"
+			if err, ok := failureByIndex[i]; ok && err != nil {
+				reason = err.Error()
+			}
+			w.failStoryContent(job, story.StoryURL, reason)
 			continue
 		}
 		if err := w.db.SetStoryContentReady(story.StoryURL, story.FullContentTui); err != nil {
@@ -682,14 +697,18 @@ func (w *Worker) regenerateStory(ctx context.Context, job db.GetJobsRow, story d
 		return
 	}
 
-	contents, err := w.provider.GenerateFullContentsTUI([]model.Story{item})
+	pending := []model.Story{item}
+	failures := recap.GenerateFullContents(w.provider, pending, 1, recap.FullContentOptions{
+		MaxInputChars:  w.cfg.FullContentMaxChars,
+		MaxOutputChars: w.cfg.FullContentMaxOutputChars,
+	})
 	switch {
-	case err != nil:
-		w.failStoryContent(job, item.StoryURL, err.Error())
-	case len(contents) == 0 || strings.TrimSpace(contents[0]) == "":
+	case len(failures) > 0:
+		w.failStoryContent(job, item.StoryURL, failures[0].Err.Error())
+	case strings.TrimSpace(pending[0].FullContentTui) == "":
 		w.failStoryContent(job, item.StoryURL, "provider returned no content")
 	default:
-		if serr := w.db.SetStoryContentReady(item.StoryURL, contents[0]); serr != nil {
+		if serr := w.db.SetStoryContentReady(item.StoryURL, pending[0].FullContentTui); serr != nil {
 			w.failStoryContent(job, item.StoryURL, serr.Error())
 		} else {
 			w.emitStoryUpdated(job, item.StoryURL)

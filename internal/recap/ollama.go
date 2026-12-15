@@ -4,25 +4,33 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"news-terminal/internal/model"
 )
 
 type OllamaProvider struct {
-	Endpoint string
-	Model    string
+	Endpoint        string
+	Model           string
+	MaxOutputTokens int
+	Timeout         time.Duration
 }
 
 type OllamaRequest struct {
-	Model  string `json:"model"`
-	Prompt string `json:"prompt"`
-	Stream bool   `json:"stream"`
+	Model   string          `json:"model"`
+	Prompt  string          `json:"prompt"`
+	Stream  bool            `json:"stream"`
+	Format  json.RawMessage `json:"format,omitempty"`
+	Options map[string]any  `json:"options,omitempty"`
 }
 
 type OllamaResponse struct {
-	Response string `json:"response"`
+	Response   string `json:"response"`
+	DoneReason string `json:"done_reason"`
+	Error      string `json:"error"`
 }
 
 func (p *OllamaProvider) GenerateSummaries(stories []model.Story) ([]string, error) {
@@ -32,63 +40,83 @@ func (p *OllamaProvider) GenerateSummaries(stories []model.Story) ([]string, err
 		sb.WriteString(fmt.Sprintf("[%d] Title: %s (%s) URL: %s\n", i+1, s.Title, s.Source, s.URL))
 	}
 
-	reqBody := OllamaRequest{
-		Model:  p.Model,
-		Prompt: sb.String(),
-		Stream: false,
-	}
-
-	bodyBytes, err := json.Marshal(reqBody)
+	text, doneReason, err := p.generate(sb.String(), true)
 	if err != nil {
 		return nil, err
 	}
-
-	resp, err := http.Post(p.Endpoint+"/api/generate", "application/json", bytes.NewBuffer(bodyBytes))
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	var ollamaResp OllamaResponse
-	if err := json.NewDecoder(resp.Body).Decode(&ollamaResp); err != nil {
-		return nil, err
-	}
-
-	return parseStringArray(ollamaResp.Response, len(stories))
+	return ParseFullContent(text, len(stories), FullContentOptions{}, doneReason)
 }
 
-func (p *OllamaProvider) GenerateFullContentsTUI(stories []model.Story) ([]string, error) {
+func (p *OllamaProvider) GenerateFullContentsTUI(stories []model.Story, opts FullContentOptions) ([]string, error) {
 	if len(stories) == 0 {
 		return nil, nil
 	}
 
-	var sb strings.Builder
-	sb.WriteString("Clean up each of the following news articles, stripping out ads, navigation menus, and boilerplate. Format each one into a clean, TUI-friendly Markdown layout suitable for terminal viewing. Return ONLY a valid JSON array of strings, where each string is the cleaned content corresponding in order to the articles below.\n\n")
-	for i, s := range stories {
-		sb.WriteString(fmt.Sprintf("[%d] Title: %s\nURL: %s\nRaw Content:\n%s\n\n", i+1, s.Title, s.URL, s.RawContent))
+	text, doneReason, err := p.generate(BuildFullContentPrompt(stories, opts), !opts.PlainText)
+	if err != nil {
+		return nil, err
 	}
+	return ParseFullContent(text, len(stories), opts, doneReason)
+}
 
+func (p *OllamaProvider) generate(prompt string, jsonMode bool) (string, string, error) {
 	reqBody := OllamaRequest{
 		Model:  p.Model,
-		Prompt: sb.String(),
+		Prompt: prompt,
 		Stream: false,
+	}
+	if jsonMode {
+		reqBody.Format = json.RawMessage(`"json"`)
+	}
+	if p.MaxOutputTokens > 0 {
+		reqBody.Options = map[string]any{"num_predict": p.MaxOutputTokens}
 	}
 
 	bodyBytes, err := json.Marshal(reqBody)
 	if err != nil {
-		return nil, err
+		return "", "", err
 	}
 
-	resp, err := http.Post(p.Endpoint+"/api/generate", "application/json", bytes.NewBuffer(bodyBytes))
+	timeout := p.Timeout
+	if timeout <= 0 {
+		timeout = defaultLLMTimeout
+	}
+	client := &http.Client{Timeout: timeout}
+
+	resp, err := client.Post(strings.TrimRight(p.Endpoint, "/")+"/api/generate", "application/json", bytes.NewBuffer(bodyBytes))
 	if err != nil {
-		return nil, err
+		return "", "", fmt.Errorf("%w: ollama request: %v", ErrTransient, err)
 	}
 	defer resp.Body.Close()
 
-	var ollamaResp OllamaResponse
-	if err := json.NewDecoder(resp.Body).Decode(&ollamaResp); err != nil {
-		return nil, err
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: read ollama response: %v", ErrTransient, err)
 	}
 
-	return parseStringArray(ollamaResp.Response, len(stories))
+	var ollamaResp OllamaResponse
+	decodeErr := json.Unmarshal(body, &ollamaResp)
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		message := strings.TrimSpace(ollamaResp.Error)
+		if message == "" {
+			message = strings.TrimSpace(string(body))
+			if len(message) > 500 {
+				message = message[:500] + "..."
+			}
+		}
+		err := fmt.Errorf("ollama HTTP %d: %s", resp.StatusCode, message)
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode >= 500 {
+			return "", "", fmt.Errorf("%w: %v", ErrTransient, err)
+		}
+		return "", "", err
+	}
+	if decodeErr != nil {
+		return "", "", fmt.Errorf("%w: decode ollama response: %v", ErrTransient, decodeErr)
+	}
+	if ollamaResp.Error != "" {
+		return "", "", fmt.Errorf("ollama error: %s", ollamaResp.Error)
+	}
+
+	return ollamaResp.Response, ollamaResp.DoneReason, nil
 }

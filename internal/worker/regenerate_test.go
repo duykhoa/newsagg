@@ -10,6 +10,7 @@ import (
 	"news-terminal/internal/config"
 	"news-terminal/internal/db"
 	"news-terminal/internal/model"
+	"news-terminal/internal/recap"
 )
 
 type scriptedProvider struct {
@@ -42,7 +43,7 @@ func (p *scriptedProvider) GenerateSummaries(stories []model.Story) ([]string, e
 	return out, nil
 }
 
-func (p *scriptedProvider) GenerateFullContentsTUI(stories []model.Story) ([]string, error) {
+func (p *scriptedProvider) GenerateFullContentsTUI(stories []model.Story, opts recap.FullContentOptions) ([]string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.contentCalls++

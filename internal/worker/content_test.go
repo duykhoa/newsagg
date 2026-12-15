@@ -12,6 +12,7 @@ import (
 	"news-terminal/internal/config"
 	"news-terminal/internal/db"
 	"news-terminal/internal/model"
+	"news-terminal/internal/recap"
 )
 
 func newWorkerTestDB(t *testing.T) *db.DB {
@@ -43,7 +44,7 @@ func (p *fakeContentProvider) GenerateSummaries(stories []model.Story) ([]string
 	return nil, nil
 }
 
-func (p *fakeContentProvider) GenerateFullContentsTUI(stories []model.Story) ([]string, error) {
+func (p *fakeContentProvider) GenerateFullContentsTUI(stories []model.Story, opts recap.FullContentOptions) ([]string, error) {
 	titles := make([]string, len(stories))
 	contents := make([]string, len(stories))
 	for i, s := range stories {
@@ -241,6 +242,70 @@ func TestGenerateFullContentUsesSourceContentFetcher(t *testing.T) {
 
 	if got := stories[0].RawContent; got != "<div class=\"articleBody\">extracted body</div>" {
 		t.Errorf("raw content = %q, want extracted article body", got)
+	}
+}
+
+type failingOneContentProvider struct {
+	fakeContentProvider
+}
+
+func (p *failingOneContentProvider) GenerateFullContentsTUI(stories []model.Story, opts recap.FullContentOptions) ([]string, error) {
+	for _, s := range stories {
+		if s.Title == "bad" {
+			return nil, &recap.ParseError{Kind: recap.ParseInvalidJSON, Err: errors.New("invalid response")}
+		}
+	}
+	return p.fakeContentProvider.GenerateFullContentsTUI(stories, opts)
+}
+
+func TestGenerateFullContentMarksOnlyFailedStory(t *testing.T) {
+	database := newWorkerTestDB(t)
+	ctx := context.Background()
+
+	sourceID, err := database.UpsertSource("Hacker News", "tech news", 14400)
+	if err != nil {
+		t.Fatalf("upsert source: %v", err)
+	}
+
+	stories := []model.Story{
+		{Title: "good", URL: "https://example.com/good", StoryURL: "https://news.ycombinator.com/item?id=10"},
+		{Title: "bad", URL: "https://example.com/bad", StoryURL: "https://news.ycombinator.com/item?id=11"},
+	}
+	for _, story := range stories {
+		if err := database.SaveStory(story, sourceID); err != nil {
+			t.Fatalf("save story: %v", err)
+		}
+	}
+
+	provider := &failingOneContentProvider{}
+	w := &Worker{
+		db:       database,
+		cfg:      &config.Config{FullContentBatchSize: 2, FullContentMaxChars: 100, FullContentMaxOutputChars: 100},
+		provider: provider,
+		fetchContent: func(url string) (string, error) {
+			return "raw " + url, nil
+		},
+	}
+
+	w.generateFullContent(ctx, db.GetJobsRow{SourceID: sourceID, Name: "Hacker News"}, stories, nil)
+
+	rows, err := database.GetStoriesBySource(ctx, db.GetStoriesBySourceParams{
+		SourceID: sql.NullInt64{Int64: sourceID, Valid: true},
+		Limit:    10,
+	})
+	if err != nil {
+		t.Fatalf("get stories: %v", err)
+	}
+	byURL := make(map[string]db.GetStoriesBySourceRow, len(rows))
+	for _, row := range rows {
+		byURL[row.StoryUrl] = row
+	}
+
+	if got := byURL[stories[0].StoryURL]; got.ContentStatus != "ready" || got.FullContentTui.String == "" {
+		t.Errorf("good story = status %q content %q, want ready with content", got.ContentStatus, got.FullContentTui.String)
+	}
+	if got := byURL[stories[1].StoryURL]; got.ContentStatus != "failed" || !got.ContentError.Valid {
+		t.Errorf("bad story = status %q error %v, want failed with error", got.ContentStatus, got.ContentError)
 	}
 }
 
